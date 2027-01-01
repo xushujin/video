@@ -3,7 +3,7 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.15.0**（`versionCode = 22`，`versionName = "1.15.0"`，tag `v1.15.0`）
+- 版本 **v1.16.0**（`versionCode = 23`，`versionName = "1.16.0"`，tag `v1.16.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
 - 31 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
@@ -196,10 +196,17 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 - **文件列表可直观看到加密状态**：加密文件的缩略图左上角有锁角标，标题旁有「已锁定」/「已加密」
   徽标（区分本会话是否已解锁）；搜索结果、继续观看、迷你播放条同样带锁角标
 - 清单（文件名 / 数量）始终明文可见 —— 文件级加密隐藏的是「内容」，不是列表的存在
-- 已加密文件在重扫时精确保留：隐藏 `.venc` 扫描器看不见，清单里的加密条目会校验密文仍在磁盘上
-  再接回、按 id / uri 去重，所以加密后重扫既不多出文件也不丢密文条目；
+- **重扫绝不丢弃加密条目**：隐藏 `.venc` 扫描器看不见，清单里的加密条目会原样保留、按 id / uri
+  去重，所以加密后重扫既不多出文件也不丢密文条目。不再用 `DocumentFile.exists()` 去判断隐藏密文
+  是否存在 —— 部分系统提供方会对隐藏文件误报「不存在」，v1.15.0 曾因此把加密条目连同 lock
+  一起删掉（密文还在磁盘上、却再也解不开），v1.16.0 已移除这条危险逻辑；
   **分组里还有加密文件时不允许移除分组**（菜单项置灰、确认按钮禁用，否则密文失去 lock 记录就永远解不开），
   需先解除加密或删除
+- **防丢恢复（sidecar）**：加密时会在密文同目录额外写一个隐藏的 `<密文名>.meta` 小文件，内容是
+  该条目的元数据（含被列表密码包裹的文件密钥，不含任何明文视频数据）；清单条目万一丢失
+  （应用数据被清、重装、崩溃时序等），重新扫描目录会自动把条目接回来 —— 前提是仍记得列表密码。
+  只有密文实际长度与 sidecar 记录的写入长度一致才会认领（避免认领中途崩溃的半截密文）；
+  升级前已有的加密文件会在下次扫描时自动补写 sidecar；解除加密 / 删除加密文件时 sidecar 一并清理
 - 加密前会趁明文还在时补齐缺失的时长 / 分辨率（加密后无法再交给系统媒体库取帧，
   列表缩略图退化为占位图标）
 - 旧版（v1.13.0 列表级加密）的数据会在输入密码解锁时自动迁移成文件级结构，
@@ -297,13 +304,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.15.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.15.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.16.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.16.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.15.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.16.0-release.apk
 ```
 
 ### 签名
@@ -324,14 +331,14 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.15.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.15.0  # 推上去即触发编译
+git tag v1.16.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.16.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
 
 - **GitHub Release**（仅 tag 构建）：自动创建/更新对应 tag 的 Release，并把 APK
-  作为附件挂上去，文件名形如 `QingYing-v1.15.0.apk`
+  作为附件挂上去，文件名形如 `QingYing-v1.16.0.apk`
   （**附件名必须纯 ASCII**：GitHub 会删掉 Release 资源名里的非 ASCII 字符）
 - **Artifact**（tag 与手动触发都有）：名为 `qingying-release-apk`，保留 90 天
 
@@ -367,7 +374,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.15.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.16.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -587,6 +594,12 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
+- **v1.16.0（修复重扫误删加密条目 + sidecar 防丢恢复）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
+  编译通过。重扫不再依赖 `exists()` 删除加密条目（全部保留）；隐藏 `.venc.meta` sidecar 在
+  加密时写入、解除加密 / 删除时清理、扫描时用于恢复丢失条目并给老条目补写；
+  删除单个加密文件改为按「还能否读到文件」判断是否已不存在，不再被 `exists()` 误判。
+  真机上需要再验证：加密 → 重扫 → 条目仍在；删除 / 解除加密后 sidecar 也被清理；
+  清应用数据后重新添加目录能从 sidecar 恢复并输入密码解锁
 - **v1.15.0（加密体验重构 + 列表密码免密加密）**：`:app:compileDebugKotlin -x :app:packageDebugResources` 编译通过；
   沙箱内 AAPT2 `packageDebugResources` 报 `Operation not permitted`，未出完整 APK。
   AES-CTR 随机定位解密算法与 KEK 包裹 / 解包链路（同 salt 批量派生、独立 salt/密码、

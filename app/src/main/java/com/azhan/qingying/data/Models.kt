@@ -126,6 +126,33 @@ data class VideoFolder(
 }
 
 /**
+ * 加密随附元数据（sidecar）：与 `.venc` 密文放在同一目录的隐藏文件 `<密文名>.meta`。
+ *
+ * 用途是**防丢恢复**：清单（DataStore）是唯一的元数据来源，一旦条目丢失
+ * （重扫误删、应用数据被清、崩溃时序等），用户即使记得密码也拿不到被密码包裹的
+ * 文件密钥（wrappedKey 在条目里），密文就永远解不开了。把同样的信息在密文旁边
+ * 留一份隐藏备份后，重新扫描目录可以自动把条目接回来；密码本身仍然不在文件里。
+ *
+ * 该文件不含明文内容，`lock` 里的 fileKey 仍是被列表密码派生出的 KEK 包裹的。
+ */
+@Serializable
+data class EncryptedSidecar(
+    val version: Int = 1,
+    /** 原明文条目的稳定 id（原文件 uri）；恢复后播放进度、清单去重都靠它。 */
+    val id: String,
+    val fileName: String,
+    val relPath: String,
+    val size: Long = 0L,
+    val modified: Long = 0L,
+    val durationMs: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val lock: FileLock,
+    /** 写入时密文的字节数：恢复时只有实际长度一致才认，避免认领写到一半的密文。 */
+    val cipherSize: Long = 0L,
+)
+
+/**
  * 旧版列表级加密的锁定态：清单还在密文里，需要输入密码解锁并迁移成文件级结构。
  */
 val VideoFolder.isLegacyLocked: Boolean get() = encrypted && videos.isEmpty()

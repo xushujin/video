@@ -22,24 +22,56 @@ class VideoScanner(private val context: Context) {
         val modified: Long,
     )
 
-    suspend fun scan(treeUri: Uri, onProgress: (Int) -> Unit = {}): List<RawVideo> =
+    /** 隐藏文件：`.venc` 密文与它的 `.venc.meta` 恢复元数据（都不进入普通视频列表）。 */
+    data class RawHidden(
+        val name: String,
+        val relPath: String,
+        val uri: Uri,
+        val size: Long,
+    )
+
+    data class ScanResult(
+        val videos: List<RawVideo>,
+        val hidden: List<RawHidden>,
+    )
+
+    suspend fun scan(treeUri: Uri, onProgress: (Int) -> Unit = {}): ScanResult =
         withContext(Dispatchers.IO) {
-            val root = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext emptyList()
+            val root = DocumentFile.fromTreeUri(context, treeUri)
+                ?: return@withContext ScanResult(emptyList(), emptyList())
             val out = ArrayList<RawVideo>(64)
-            walk(root, "", 0, out)
+            val hidden = ArrayList<RawHidden>()
+            walk(root, "", 0, out, hidden)
             onProgress(out.size)
-            out
+            ScanResult(out, hidden)
         }
 
-    private fun walk(dir: DocumentFile, path: String, depth: Int, out: MutableList<RawVideo>) {
+    private fun walk(
+        dir: DocumentFile,
+        path: String,
+        depth: Int,
+        out: MutableList<RawVideo>,
+        hidden: MutableList<RawHidden>,
+    ) {
         if (depth > MAX_DEPTH || out.size >= MAX_FILES) return
         val children = runCatching { dir.listFiles() }.getOrNull() ?: return
         for (child in children) {
             val name = child.name ?: continue
-            // 跳过隐藏文件与隐藏目录（.thumbnails / .nomedia 之类）
-            if (name.startsWith('.')) continue
+            if (name.startsWith('.')) {
+                // 隐藏文件不进普通视频列表；但 .venc 密文与 .venc.meta 元数据要单独收集，
+                // 供重扫时核对密文 / 从 sidecar 恢复丢失的清单条目。
+                if (!child.isDirectory && (name.endsWith(CIPHER_SUFFIX) || name.endsWith(META_SUFFIX))) {
+                    hidden += RawHidden(
+                        name = name,
+                        relPath = if (path.isEmpty()) name else "$path/$name",
+                        uri = child.uri,
+                        size = runCatching { child.length() }.getOrDefault(0L),
+                    )
+                }
+                continue
+            }
             if (child.isDirectory) {
-                walk(child, if (path.isEmpty()) name else "$path/$name", depth + 1, out)
+                walk(child, if (path.isEmpty()) name else "$path/$name", depth + 1, out, hidden)
                 if (out.size >= MAX_FILES) return
                 continue
             }
@@ -95,6 +127,8 @@ class VideoScanner(private val context: Context) {
     companion object {
         private const val MAX_DEPTH = 8
         private const val MAX_FILES = 3000
+        private const val CIPHER_SUFFIX = ".venc"
+        private const val META_SUFFIX = ".venc.meta"
 
         /**
          * 支持格式。以 ExoPlayer 内置软/硬解码覆盖为准：

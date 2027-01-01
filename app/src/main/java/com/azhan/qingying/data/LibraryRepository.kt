@@ -20,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import java.io.FileNotFoundException
 import java.util.Base64
 import java.util.UUID
@@ -83,6 +84,10 @@ class LibraryRepository(
 ) {
 
     private val mutex = Mutex()
+    private val sidecarJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     private val _folders = MutableStateFlow<List<VideoFolder>>(emptyList())
     val folders: StateFlow<List<VideoFolder>> = _folders.asStateFlow()
@@ -223,26 +228,42 @@ class LibraryRepository(
 
         ensureTreeWritable(video.folderId)
 
-        val document = runCatching { DocumentFile.fromSingleUri(context, Uri.parse(video.uri)) }.getOrNull()
-        if (document == null || !document.exists()) {
-            // 文件本来就不在了：幂等地把清单条目清掉即可
-            removeFromLibrary(video)
-            return@withContext DeleteResult.Deleted(video.title, fileMissing = true)
-        }
-
-        val deleted = try {
-            document.delete()
-        } catch (e: SecurityException) {
-            return@withContext DeleteResult.Failed(
-                "没有删除权限。回到首页重新选择一次这个文件夹（会重新申请读写授权）再试",
-            )
-        } catch (t: Throwable) {
-            return@withContext DeleteResult.Failed(t.message ?: "删除失败")
+        val uri = Uri.parse(video.uri)
+        val document = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
+        val docName = runCatching { document?.name }.getOrNull()
+        var deleteError: String? = null
+        val deleted = if (document == null) {
+            false
+        } else {
+            try {
+                document.delete()
+            } catch (e: SecurityException) {
+                return@withContext DeleteResult.Failed(
+                    "没有删除权限。回到首页重新选择一次这个文件夹（会重新申请读写授权）再试",
+                )
+            } catch (t: Throwable) {
+                deleteError = t.message
+                false
+            }
         }
         if (!deleted) {
-            return@withContext DeleteResult.Failed("系统拒绝删除这个文件（可能被其他 App 占用或只读）")
+            // 不用 exists() 判断：部分提供方对隐藏的 `.venc` 会误报不存在，
+            // 之前因此出现过「误以为文件已不在，只删了清单记录却留下密文」。
+            // 直接看还能不能读到这个文件：读不到才当作本来就不在。
+            val stillReadable = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { true } ?: false
+            }.getOrDefault(false)
+            if (!stillReadable) {
+                cleanupSidecar(video)
+                removeFromLibrary(video)
+                return@withContext DeleteResult.Deleted(video.title, fileMissing = true)
+            }
+            return@withContext DeleteResult.Failed(
+                deleteError ?: "系统拒绝删除这个文件（可能被其他 App 占用或只读）",
+            )
         }
 
+        if (video.encrypted) cleanupSidecar(video, docName)
         removeFromLibrary(video)
         DeleteResult.Deleted(video.title)
     }
@@ -265,27 +286,78 @@ class LibraryRepository(
     /**
      * 扫描并覆盖该目录的视频清单。
      *
-     * 重扫的三条不变量（加密后重扫既不能多出文件，也不能丢密文条目）：
+     * 重扫的三条不变量（加密后重扫既不能多出文件，也**绝不能丢掉加密条目**）：
      * - 明文视频来自 [VideoScanner]，保留已有 `durationMs` / `width` / `height`；
-     * - 加密文件是隐藏的 `.venc`，扫描器看不见，需把清单里已加密的条目接回来；
-     *   但只接回**密文文件仍在磁盘上**的条目 —— 用户在文件管理器里删掉密文后重扫，
-     *   不会残留打不开的「幽灵条目」；
+     * - 加密条目（隐藏 `.venc` 扫描器看不见）**全部保留**，绝不靠 `exists()` 之类的
+     *   试探性检查去删除它们 —— 提供方对隐藏文件报不存在时会把包裹密钥的 lock
+     *   一起删掉，密文就永远解不开了（v1.15.0 的真实事故）；外部删掉的密文要清理
+     *   由用户在列表里删除该条目，或直接删除密文后自行移除记录；
+     * - 隐藏的 `.venc.meta` sidecar 是清单丢失时的恢复来源：密文长度与记录一致才认领，
+     *   清单里已有的条目始终优先；老条目没有 sidecar 的会在扫描时补写一份；
      * - 按 id / uri 去重并排除任何命中的密文 uri，保证重扫后条目数与磁盘精确一致。
      */
     private suspend fun scanInto(folderId: String, treeUri: Uri): Int {
-        val raw = scanner.scan(treeUri)
+        val scan = scanner.scan(treeUri)
         val previous = mutex.withLock {
             _folders.value.firstOrNull { it.id == folderId }?.videos.orEmpty()
         }
+        val previousEncrypted = previous.filter { it.encrypted }
+        val previousEncryptedIds = previousEncrypted.map { it.id }.toSet()
+        val previousEncryptedUris = previousEncrypted.map { it.uri }.toSet()
         val byId = previous.associateBy { it.id }
-        val encryptedUris = previous.filter { it.encrypted }.map { it.uri }.toSet()
+        val byUri = previous.associateBy { it.uri }
         val now = System.currentTimeMillis()
 
-        val scanned = raw.mapNotNull { item ->
+        val hiddenCiphers = scan.hidden.filter { it.name.endsWith(CIPHER_SUFFIX) }
+        val hiddenMetas = scan.hidden.filter { it.name.endsWith(SIDECAR_META_SUFFIX) }
+        val cipherByRel = hiddenCiphers.associateBy { it.relPath }
+        val cipherByUri = hiddenCiphers.associateBy { it.uri.toString() }
+        val metaRelPaths = hiddenMetas.map { it.relPath }.toSet()
+
+        // 1) 从 sidecar 恢复清单里已经丢失的加密条目。密文长度必须与写入时一致，
+        //    避免把中途崩溃留下的半截密文认领成完整文件。
+        val recovered = ArrayList<VideoItem>()
+        for (meta in hiddenMetas) {
+            val cipherRel = meta.relPath.removeSuffix(SIDECAR_META_EXTRA_SUFFIX)
+            val cipher = cipherByRel[cipherRel] ?: continue
+            val sidecar = parseSidecar(meta.uri) ?: continue
+            val cipherSize = if (cipher.size > 0L) cipher.size else sizeOfUri(cipher.uri)
+            if (sidecar.cipherSize <= 0L || cipherSize != sidecar.cipherSize) continue
+            if (sidecar.id in previousEncryptedIds) continue
+            if (cipher.uri.toString() in previousEncryptedUris) continue
+            recovered += VideoItem(
+                id = sidecar.id,
+                uri = cipher.uri.toString(),
+                folderId = folderId,
+                fileName = sidecar.fileName,
+                relPath = sidecar.relPath.ifBlank { sidecar.fileName },
+                size = sidecar.size,
+                modified = sidecar.modified,
+                durationMs = sidecar.durationMs,
+                width = sidecar.width,
+                height = sidecar.height,
+                encrypted = true,
+                lock = sidecar.lock,
+            )
+        }
+
+        // 2) 加密条目全部保留：清单原有条目优先，其次才是 sidecar 恢复出来的条目。
+        val encryptedFinal = LinkedHashMap<String, VideoItem>()
+        for (entry in previousEncrypted) encryptedFinal[entry.id] = entry
+        val finalUris = encryptedFinal.values.map { it.uri }.toMutableSet()
+        for (item in recovered) {
+            if (encryptedFinal.containsKey(item.id)) continue
+            if (!finalUris.add(item.uri)) continue
+            encryptedFinal[item.id] = item
+        }
+
+        // 3) 明文扫描：排除已登记的密文 uri 与被加密条目占用的原始 id
+        //    （崩溃后残留的同名明文由第 4 步按密文校验结果清理）。
+        val scanned = scan.videos.mapNotNull { item ->
             val uri = item.uri.toString()
-            // 防御：绝不再把已登记为密文的 uri 当成明文收进清单
-            if (uri in encryptedUris) return@mapNotNull null
-            val old = byId[uri]
+            if (uri in previousEncryptedUris) return@mapNotNull null
+            if (uri in encryptedFinal.keys) return@mapNotNull null
+            val old = byId[uri] ?: byUri[uri]
             VideoItem(
                 id = uri,
                 uri = uri,
@@ -299,24 +371,43 @@ class LibraryRepository(
                 height = old?.height ?: 0,
             )
         }
-        // 隐藏密文扫描不到：接回密文仍在的加密条目（校验磁盘存在性）
-        val encryptedKept = previous.filter { entry ->
-            entry.encrypted && runCatching {
-                DocumentFile.fromSingleUri(context, Uri.parse(entry.uri))?.exists() == true
-            }.getOrDefault(false)
-        }
         val seenIds = HashSet<String>()
         val seenUris = HashSet<String>()
-        val videos = (scanned + encryptedKept)
+        val videos = (scanned + encryptedFinal.values)
             .filter { seenIds.add(it.id) && seenUris.add(it.uri) }
             .sortedWith(compareBy(NaturalOrder) { it.relPath })
 
-        // 密文已被外部删除的条目：一并清理内存密钥与播放进度
-        val vanished = previous.filter { it.encrypted && it.id !in seenIds }
-        if (vanished.isNotEmpty()) {
-            EncryptionSession.unregisterAll(vanished.map { it.id })
-            _unlockedVideoIds.value = _unlockedVideoIds.value - vanished.map { it.id }.toSet()
-            vanished.forEach { clearProgress(it.id) }
+        // 4) 补完崩溃残留：加密流程是 写密文 → 写 sidecar → 删明文 → 写清单。
+        //    如果 sidecar 校验通过 但 清单还没更新，原明文会作为第二条被扫到：
+        //    以校验通过的加密条目为准，把这个同名明文删掉，避免明文暴露。
+        if (recovered.isNotEmpty()) {
+            val adoptedById = recovered
+                .filter { encryptedFinal[it.id]?.uri == it.uri }
+                .associateBy { it.id }
+            for (plain in scan.videos) {
+                val uri = plain.uri.toString()
+                if (uri in adoptedById) deleteDoc(uri)
+            }
+        }
+
+        // 5) 给老条目补写 sidecar：升级前的加密文件只有清单里才有 lock，
+        //    补一份隐藏备份后，以后即使清单丢了也能恢复。
+        if (hiddenCiphers.isNotEmpty()) {
+            val parents = HashMap<String, DocumentFile>()
+            for (entry in encryptedFinal.values) {
+                val cipher = cipherByUri[entry.uri] ?: continue
+                if (cipher.relPath + SIDECAR_META_EXTRA_SUFFIX in metaRelPaths) continue
+                val lock = entry.lock ?: continue
+                runCatching {
+                    val parent = parentDirOf(
+                        treeUri.toString(),
+                        entry.relPath.ifBlank { entry.fileName },
+                        parents,
+                    )
+                    val cipherSize = if (cipher.size > 0L) cipher.size else sizeOfUri(cipher.uri)
+                    if (cipherSize > 0L) writeSidecar(parent, cipher.name, entry, lock, cipherSize)
+                }
+            }
         }
 
         mutate { list ->
@@ -812,9 +903,9 @@ class LibraryRepository(
             wrappedKey = wrapped,
             iterations = LOCK_ITERATIONS,
         )
-        val encrypted = encryptVideoFile(video, fileKey, parents)
+        val encrypted = encryptVideoFile(video, fileKey, lock, parents)
         EncryptionSession.register(video.id, fileKey)
-        return encrypted.copy(lock = lock)
+        return encrypted
     }
 
     /** 解密一个文件（不改清单，返回还原后的条目）。 */
@@ -871,8 +962,8 @@ class LibraryRepository(
     }
 
     private fun createHiddenDoc(parent: DocumentFile): DocumentFile {
-        val name = ".${UUID.randomUUID().toString().replace("-", "")}.venc"
-        return parent.createFile("application/octet-stream", name)
+        val name = ".${UUID.randomUUID().toString().replace("-", "")}$CIPHER_SUFFIX"
+        return parent.createFile(SIDECAR_MIME, name)
             ?: throw IllegalStateException("无法创建加密文件（可能缺少写权限）")
     }
 
@@ -883,13 +974,16 @@ class LibraryRepository(
     private fun encryptVideoFile(
         video: VideoItem,
         key: SecretKeySpec,
+        lock: FileLock,
         parents: MutableMap<String, DocumentFile>,
     ): VideoItem {
         if (video.encrypted) return video
         val parent = parentDirOf(video.folderId, video.relPath, parents)
         var newDoc: DocumentFile? = null
+        var cipherName: String? = null
         try {
             newDoc = createHiddenDoc(parent)
+            cipherName = newDoc.name
             val input = context.contentResolver.openInputStream(Uri.parse(video.uri))
                 ?: throw FileNotFoundException("无法读取原文件")
             input.use { source ->
@@ -897,16 +991,29 @@ class LibraryRepository(
                     ?: throw IllegalStateException("无法写入加密文件")
                 out.use { target -> PlaylistCrypto.encryptStream(source, target, key) }
             }
+            val encrypted = video.copy(
+                uri = newDoc.uri.toString(),
+                encrypted = true,
+                lock = lock,
+            )
+            // 防丢备份：在删除明文之前把条目元数据（含被密码包裹的文件密钥）
+            // 写成同目录的隐藏 sidecar。即使清单丢失 / 应用数据被清，
+            // 重新扫描目录也能恢复条目；写失败不影响加密本身（尽力而为）。
+            val actualName = cipherName
+            if (actualName != null) {
+                val cipherSize = sizeOfUri(newDoc.uri)
+                if (cipherSize > 0L) {
+                    runCatching { writeSidecar(parent, actualName, encrypted, lock, cipherSize) }
+                }
+            }
             // 密文完整写好后才删原文件；删不掉则整体回滚，避免留下孤儿密文
             if (!deleteDoc(video.uri)) {
                 throw IllegalStateException("无法删除原文件（缺少写权限）")
             }
-            return video.copy(
-                uri = newDoc.uri.toString(),
-                encrypted = true,
-            )
+            return encrypted
         } catch (t: Throwable) {
             runCatching { newDoc?.delete() }
+            cipherName?.let { deleteSidecar(parent, it) }
             throw t
         }
     }
@@ -918,6 +1025,7 @@ class LibraryRepository(
     ): VideoItem {
         if (!video.encrypted) return video
         val parent = parentDirOf(video.folderId, video.relPath, parents)
+        val cipherName = documentNameOf(video.uri)
         val doc = parent.createFile(mimeFor(video.fileName), video.fileName)
             ?: throw IllegalStateException("无法还原文件（可能缺少写权限）")
         try {
@@ -931,6 +1039,7 @@ class LibraryRepository(
             if (!deleteDoc(video.uri)) {
                 throw IllegalStateException("无法删除加密文件")
             }
+            if (cipherName != null) deleteSidecar(parent, cipherName)
             val actualName = doc.name ?: video.fileName
             val dir = video.relPath.substringBeforeLast('/', "")
             val newRel = if (dir.isEmpty()) actualName else "$dir/$actualName"
@@ -945,6 +1054,91 @@ class LibraryRepository(
             runCatching { doc.delete() }
             throw t
         }
+    }
+
+    // ------------------------------------------------------------ 加密元数据 sidecar
+
+    /**
+     * 把加密条目的恢复元数据写成密文同目录的隐藏文件 `<密文名>.meta`。
+     * 内容不包含明文视频数据，也与清单里的条目信息一致（lock 仍是密码包裹的）。
+     */
+    private fun writeSidecar(
+        parent: DocumentFile,
+        cipherName: String,
+        item: VideoItem,
+        lock: FileLock,
+        cipherSize: Long,
+    ) {
+        val sidecar = EncryptedSidecar(
+            id = item.id,
+            fileName = item.fileName,
+            relPath = item.relPath,
+            size = item.size,
+            modified = item.modified,
+            durationMs = item.durationMs,
+            width = item.width,
+            height = item.height,
+            lock = lock,
+            cipherSize = cipherSize,
+        )
+        val bytes = sidecarJson
+            .encodeToString(EncryptedSidecar.serializer(), sidecar)
+            .toByteArray(Charsets.UTF_8)
+        val metaName = cipherName + SIDECAR_META_EXTRA_SUFFIX
+        val doc = parent.findFile(metaName) ?: parent.createFile(SIDECAR_MIME, metaName) ?: return
+        val out = context.contentResolver.openOutputStream(doc.uri, "wt") ?: return
+        out.use { it.write(bytes) }
+    }
+
+    private fun parseSidecar(uri: Uri): EncryptedSidecar? = runCatching {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(MAX_SIDECAR_BYTES + 1)
+            var off = 0
+            while (off < buf.size) {
+                val n = input.read(buf, off, buf.size - off)
+                if (n < 0) break
+                off += n
+            }
+            if (off > MAX_SIDECAR_BYTES) null else buf.copyOf(off)
+        } ?: return@runCatching null
+        sidecarJson.decodeFromString(EncryptedSidecar.serializer(), String(bytes, Charsets.UTF_8))
+    }.getOrNull()
+
+    private fun deleteSidecar(parent: DocumentFile, cipherName: String) {
+        runCatching { parent.findFile(cipherName + SIDECAR_META_EXTRA_SUFFIX)?.delete() }
+    }
+
+    private fun cleanupSidecar(video: VideoItem, knownCipherName: String? = null) {
+        if (!video.encrypted) return
+        val cipherName = knownCipherName ?: documentNameOf(video.uri) ?: return
+        runCatching {
+            val parent = parentDirOf(
+                video.folderId,
+                video.relPath.ifBlank { video.fileName },
+                HashMap(),
+            )
+            deleteSidecar(parent, cipherName)
+        }
+    }
+
+    /** 取 document uri 对应的文件名（优先走 DocumentFile，失败时从 uri 末段兜底）。 */
+    private fun documentNameOf(uriString: String): String? {
+        val uri = Uri.parse(uriString)
+        val fromDoc = runCatching { DocumentFile.fromSingleUri(context, uri)?.name }.getOrNull()
+        if (!fromDoc.isNullOrBlank()) return fromDoc
+        return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+    }
+
+    private fun sizeOfUri(uri: Uri): Long {
+        val fromDoc = runCatching { DocumentFile.fromSingleUri(context, uri)?.length() }.getOrNull() ?: 0L
+        if (fromDoc > 0L) return fromDoc
+        val fromFd = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+        }.getOrNull() ?: -1L
+        if (fromFd > 0L) return fromFd
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+        }.getOrNull()?.takeIf { it > 0L } ?: 0L
     }
 
     private fun mimeFor(fileName: String): String = when (fileName.substringAfterLast('.', "").lowercase()) {
@@ -984,5 +1178,14 @@ class LibraryRepository(
 
         /** PBKDF2 迭代次数：与同系列一致，兼顾老设备解锁速度与暴力破解成本。 */
         private const val LOCK_ITERATIONS = 120_000
+
+        /** 密文文件后缀（隐藏随机名 `.xxx.venc`）。 */
+        private const val CIPHER_SUFFIX = ".venc"
+
+        /** sidecar 恢复元数据的相对后缀：与密文同目录，名字是 `<密文名>.meta`。 */
+        private const val SIDECAR_META_EXTRA_SUFFIX = ".meta"
+        private const val SIDECAR_META_SUFFIX = CIPHER_SUFFIX + SIDECAR_META_EXTRA_SUFFIX
+        private const val SIDECAR_MIME = "application/octet-stream"
+        private const val MAX_SIDECAR_BYTES = 64 * 1024
     }
 }
