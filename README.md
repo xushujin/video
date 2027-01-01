@@ -3,7 +3,7 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.13.0**（`versionCode = 20`，`versionName = "1.13.0"`，tag `v1.13.0`）
+- 版本 **v1.14.0**（`versionCode = 21`，`versionName = "1.14.0"`，tag `v1.14.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
 - 30 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
@@ -198,7 +198,7 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
   分组里还有加密文件时不允许移除分组（否则密文失去 lock 记录就永远解不开），需先解除加密或删除
 - 加密前会趁明文还在时补齐缺失的时长 / 分辨率（加密后无法再交给系统媒体库取帧，
   列表缩略图退化为占位图标）
-- 旧版（v1.13.0 之前）整列表加密的数据会在输入密码解锁时自动迁移成文件级结构，
+- 旧版（v1.13.0 列表级加密）的数据会在输入密码解锁时自动迁移成文件级结构，
   旧密码沿用为列表锁定密码，磁盘上的密文不需要重新加密
 - 说明：文件是真正加密写回的，请务必记住列表锁定密码；忘记密码将无法恢复加密的视频文件
 
@@ -292,13 +292,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.13.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.13.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.14.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.14.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.13.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.14.0-release.apk
 ```
 
 ### 签名
@@ -319,14 +319,14 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.13.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.13.0  # 推上去即触发编译
+git tag v1.14.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.14.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
 
 - **GitHub Release**（仅 tag 构建）：自动创建/更新对应 tag 的 Release，并把 APK
-  作为附件挂上去，文件名形如 `QingYing-v1.13.0.apk`
+  作为附件挂上去，文件名形如 `QingYing-v1.14.0.apk`
   （**附件名必须纯 ASCII**：GitHub 会删掉 Release 资源名里的非 ASCII 字符）
 - **Artifact**（tag 与手动触发都有）：名为 `qingying-release-apk`，保留 90 天
 
@@ -362,7 +362,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.13.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.14.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -582,7 +582,7 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
-- **v1.13.0（文件加密）**：`:app:compileDebugKotlin -x :app:packageDebugResources` 编译通过；
+- **v1.14.0（文件级加密 + 列表锁定密码）**：`:app:compileDebugKotlin -x :app:packageDebugResources` 编译通过；
   沙箱内 AAPT2 `packageDebugResources` 报 `Operation not permitted`，未出完整 APK。
   AES-CTR 随机定位解密算法与 KEK 包裹 / 解包链路（同 salt 批量派生、独立 salt/密码、
   错误密码拒绝、按 salt 缓存批量解密）已用 JVM 模拟测试覆盖不同文件长度 / 偏移 /
