@@ -5,8 +5,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -15,6 +17,8 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -46,8 +50,10 @@ fun VideoThumbnail(
     loader: ThumbnailLoader,
     uri: String,
     modifier: Modifier = Modifier,
-    cornerRadius: androidx.compose.ui.unit.Dp = 10.dp,
+    cornerRadius: Dp = 10.dp,
     badge: String? = null,
+    /** 文件已加密时在左上角叠加一个醒目的锁角标，列表里一眼可辨。 */
+    encrypted: Boolean = false,
 ) {
     val palette = LocalNeuPalette.current
     val bitmap = rememberThumbnail(loader, uri)
@@ -88,6 +94,24 @@ fun VideoThumbnail(
                     text = badge,
                     color = palette.textPrimary,
                     fontSize = 10.sp,
+                )
+            }
+        }
+
+        if (encrypted) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(palette.accent)
+                    .padding(4.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = "已加密",
+                    tint = if (palette.isDark) Color(0xFF16181D) else Color.White,
+                    modifier = Modifier.size(13.dp),
                 )
             }
         }

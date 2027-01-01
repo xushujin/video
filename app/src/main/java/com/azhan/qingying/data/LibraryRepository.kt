@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import com.azhan.qingying.security.DeviceKeyStore
 import com.azhan.qingying.security.EncryptionSession
 import com.azhan.qingying.security.PlaylistCrypto
 import com.azhan.qingying.util.NaturalOrder
@@ -50,6 +51,8 @@ sealed interface CryptoResult {
     data class Encrypted(val count: Int, val failed: List<String>) : CryptoResult
     data class Unlocked(val count: Int) : CryptoResult
     data class Decrypted(val count: Int, val failed: List<String>) : CryptoResult
+    /** 列表密码已设置成功（此时还没加密任何文件）。 */
+    data object PasswordSet : CryptoResult
     data class Failed(val message: String) : CryptoResult
 }
 
@@ -262,22 +265,30 @@ class LibraryRepository(
     /**
      * 扫描并覆盖该目录的视频清单。
      *
-     * - 保留已有视频的 `durationMs` / `width` / `height` —— 后台探测补上的，丢了就得重等；
-     * - **保留已加密的条目**：加密文件在磁盘上是隐藏的 `.venc`，扫描器看不见它们，
-     *   直接覆盖清单会把加密文件丢掉（密文还在磁盘上，却失去了 lock 记录）。
+     * 重扫的三条不变量（加密后重扫既不能多出文件，也不能丢密文条目）：
+     * - 明文视频来自 [VideoScanner]，保留已有 `durationMs` / `width` / `height`；
+     * - 加密文件是隐藏的 `.venc`，扫描器看不见，需把清单里已加密的条目接回来；
+     *   但只接回**密文文件仍在磁盘上**的条目 —— 用户在文件管理器里删掉密文后重扫，
+     *   不会残留打不开的「幽灵条目」；
+     * - 按 id / uri 去重并排除任何命中的密文 uri，保证重扫后条目数与磁盘精确一致。
      */
     private suspend fun scanInto(folderId: String, treeUri: Uri): Int {
         val raw = scanner.scan(treeUri)
         val previous = mutex.withLock {
             _folders.value.firstOrNull { it.id == folderId }?.videos.orEmpty()
-                .associateBy { it.id }
         }
+        val byId = previous.associateBy { it.id }
+        val encryptedUris = previous.filter { it.encrypted }.map { it.uri }.toSet()
         val now = System.currentTimeMillis()
-        val scanned = raw.map { item ->
-            val old = previous[item.uri.toString()]
+
+        val scanned = raw.mapNotNull { item ->
+            val uri = item.uri.toString()
+            // 防御：绝不再把已登记为密文的 uri 当成明文收进清单
+            if (uri in encryptedUris) return@mapNotNull null
+            val old = byId[uri]
             VideoItem(
-                id = item.uri.toString(),
-                uri = item.uri.toString(),
+                id = uri,
+                uri = uri,
                 folderId = folderId,
                 fileName = item.fileName,
                 relPath = item.relPath,
@@ -288,10 +299,25 @@ class LibraryRepository(
                 height = old?.height ?: 0,
             )
         }
-        // 隐藏密文扫描不到：把之前就加密的条目原样接回来
-        val encryptedKept = previous.values.filter { it.encrypted }
+        // 隐藏密文扫描不到：接回密文仍在的加密条目（校验磁盘存在性）
+        val encryptedKept = previous.filter { entry ->
+            entry.encrypted && runCatching {
+                DocumentFile.fromSingleUri(context, Uri.parse(entry.uri))?.exists() == true
+            }.getOrDefault(false)
+        }
+        val seenIds = HashSet<String>()
+        val seenUris = HashSet<String>()
         val videos = (scanned + encryptedKept)
+            .filter { seenIds.add(it.id) && seenUris.add(it.uri) }
             .sortedWith(compareBy(NaturalOrder) { it.relPath })
+
+        // 密文已被外部删除的条目：一并清理内存密钥与播放进度
+        val vanished = previous.filter { it.encrypted && it.id !in seenIds }
+        if (vanished.isNotEmpty()) {
+            EncryptionSession.unregisterAll(vanished.map { it.id })
+            _unlockedVideoIds.value = _unlockedVideoIds.value - vanished.map { it.id }.toSet()
+            vanished.forEach { clearProgress(it.id) }
+        }
 
         mutate { list ->
             list.map { folder ->
@@ -302,7 +328,7 @@ class LibraryRepository(
                 }
             }
         }
-        return scanned.size + encryptedKept.size
+        return videos.size
     }
 
     // ------------------------------------------------------------ 时长探测
@@ -406,6 +432,35 @@ class LibraryRepository(
     // ------------------------------------------------------------ 文件加密（每个视频独立）
 
     /**
+     * 设置列表锁定密码（列表还没设过密码时调用）。
+     *
+     * 密码经 PBKDF2 派生 KEK，只保存：随机盐、被 KEK 包裹的验证密钥（校验密码用）、
+     * 以及被设备主密钥包裹的 KEK（[FileLock.kekEnvelope]，供加密免密取用）。
+     * 密码本身不落盘、无法找回。之后加密 / 解锁 / 解除加密都用这一个列表密码。
+     */
+    suspend fun setFolderPassword(folderId: String, password: String): CryptoResult {
+        val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
+            ?: return CryptoResult.Failed("目录不存在")
+        if (folder.folderLock != null) return CryptoResult.Failed("这个列表已经设置过锁定密码")
+        if (password.length < 4) return CryptoResult.Failed("密码至少需要 4 位")
+
+        return withContext(Dispatchers.IO) {
+            val salt = PlaylistCrypto.newSalt()
+            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
+            val lock = FileLock(
+                salt = Base64.getEncoder().encodeToString(salt),
+                wrappedKey = PlaylistCrypto.wrapKeyWith(kek, PlaylistCrypto.newFileKey()),
+                iterations = LOCK_ITERATIONS,
+                kekEnvelope = DeviceKeyStore.wrap(kek.encoded),
+            )
+            mutate { list ->
+                list.map { if (it.id == folderId) it.copy(folderLock = lock) else it }
+            }
+            CryptoResult.PasswordSet
+        }
+    }
+
+    /**
      * 输入密码解锁一个旧版（列表级）加密分组，并把它迁移成文件级结构。
      * 旧格式所有文件共用一把 key：迁移时把分组的 lock 原样拆给每个加密文件，
      * 磁盘上的密文不需要动，之后就能按文件单独解锁 / 解除加密 / 删除。
@@ -433,13 +488,24 @@ class LibraryRepository(
             }
 
             val encryptedIds = migrated.filter { it.encrypted }.map { it.id }
+            // 旧密码沿用为列表锁定密码：仅在密码已校验通过时补设备密钥包裹的 KEK，
+            // 这样迁移后加密新文件同样免密（kekEnvelope 必须与密码派生的 KEK 严格一致）
+            val migratedFolderLock = if (sessionKey != null) {
+                val legacyKek = PlaylistCrypto.deriveKek(
+                    password.toCharArray(),
+                    Base64.getDecoder().decode(legacyLock.salt),
+                    legacyLock.iterations,
+                )
+                legacyLock.copy(kekEnvelope = DeviceKeyStore.wrap(legacyKek.encoded))
+            } else {
+                legacyLock
+            }
             mutex.withLock {
                 val next = _folders.value.map { item ->
                     if (item.id == folderId) {
                         item.copy(
                             videos = migrated,
-                            // 旧密码直接沿用为列表锁定密码：之后单文件加密 / 解锁都用它
-                            folderLock = legacyLock,
+                            folderLock = migratedFolderLock,
                             encrypted = false,
                             lock = null,
                             encryptedVideos = null,
@@ -463,22 +529,22 @@ class LibraryRepository(
 
     /**
      * 加密单个视频：改写成隐藏的随机名 `.venc` 密文文件并删除原明文。
-     * 使用**所属列表的锁定密码**：列表还没设过密码时先设置它，设过则验证；
-     * 文件本身获得独立的 fileKey（用锁定密码包裹后存在条目上），
+     * 直接使用所属列表的锁定密码（从 [FileLock.kekEnvelope] 解出 KEK），**不需要再输入密码**；
+     * 列表还没设过密码时请先调用 [setFolderPassword]。
+     * 文件本身获得独立的 fileKey（用 KEK 包裹后存在条目上），
      * 所以单文件的锁定、删除依然互不影响。
      */
-    suspend fun encryptVideo(videoId: String, password: String): CryptoResult {
+    suspend fun encryptVideo(videoId: String): CryptoResult {
         val video = findVideo(videoId)
             ?: return CryptoResult.Failed("这个视频已经不在列表里了")
         if (video.encrypted) return CryptoResult.Failed("这个文件已经加密了")
-        if (password.length < 4) return CryptoResult.Failed("密码至少需要 4 位")
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(video.folderId)
             val folder = findFolder(video.folderId)
                 ?: return@withContext CryptoResult.Failed("目录不存在")
-            val (salt, kek) = resolveFolderKek(folder, password)
-                ?: return@withContext CryptoResult.Failed("列表锁定密码错误")
+            val (salt, kek) = folderEncryptKey(folder)
+                ?: return@withContext CryptoResult.Failed("请先设置列表锁定密码，或重新添加该目录以刷新设备密钥")
 
             val encrypted = try {
                 _cryptoProgress.value = CryptoProgress(video.folderId, CryptoAction.ENCRYPT, 0, 1, video.fileName)
@@ -496,23 +562,22 @@ class LibraryRepository(
 
     /**
      * 加密整个列表：对目录内（含子目录）所有还没加密的视频逐个加密。
-     * 使用列表的锁定密码（没设过就先设置），密码只做一次 PBKDF2 派生，
+     * 直接使用列表的锁定密码（从 [FileLock.kekEnvelope] 解出 KEK），**不需要再输入密码**；
      * 每把文件密钥用它快速包裹（各文件独立，之后可单独锁定 / 删除）。
      *
      * 中途个别文件失败（例如权限不足）不会丢数据：失败的原文件保持原样，
      * 并在结果里把失败文件名报给用户。
      */
-    suspend fun encryptFolder(folderId: String, password: String): CryptoResult {
+    suspend fun encryptFolder(folderId: String): CryptoResult {
         val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
             ?: return CryptoResult.Failed("目录不存在")
         val targets = folder.videos.filter { !it.encrypted }
         if (targets.isEmpty()) return CryptoResult.Failed("列表里没有可加密的视频")
-        if (password.length < 4) return CryptoResult.Failed("密码至少需要 4 位")
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(folderId)
-            val (salt, kek) = resolveFolderKek(folder, password)
-                ?: return@withContext CryptoResult.Failed("列表锁定密码错误")
+            val (salt, kek) = folderEncryptKey(folder)
+                ?: return@withContext CryptoResult.Failed("请先设置列表锁定密码，或重新添加该目录以刷新设备密钥")
             val parents = HashMap<String, DocumentFile>()
             val updatedIds = ArrayList<String>(targets.size)
             val failed = ArrayList<String>()
@@ -686,42 +751,17 @@ class LibraryRepository(
     }
 
     /**
-     * 解析（或在未设置时初始化）列表锁定密码，返回用于包裹文件密钥的 (salt, KEK)。
+     * 取列表加密用的 (salt, KEK)：从 [FileLock.kekEnvelope] 用设备主密钥解出 KEK，
+     * 因此加密文件不需要用户输入密码。[salt] 与 folderLock.salt 一致，
+     * 之后解锁 / 解除加密时用密码 + 这个 salt 重新派生同一个 KEK 解开文件密钥。
      *
-     * - 列表还没设置过密码：用 [password] 初始化 [VideoFolder.folderLock]
-     *   （包裹一把随机验证密钥，仅用于校验密码，不参与文件加密）；
-     * - 已设置过：验证密码，不匹配返回 null（"列表锁定密码错误"）。
-     *
-     * 返回的 KEK 与 folderLock.salt 对应，加密文件时用它包裹每把独立的 fileKey，
-     * 条目上的 lock.salt 与 folderLock.salt 一致 —— 之后单文件解锁 / 解除加密
-     * 输入的同样是这个列表密码。
+     * 老版本（无 kekEnvelope）或换机导致设备密钥失效时返回 null。
      */
-    private suspend fun resolveFolderKek(
-        folder: VideoFolder,
-        password: String,
-    ): Pair<ByteArray, SecretKeySpec>? {
-        val existing = folder.folderLock
-        if (existing == null) {
-            val salt = PlaylistCrypto.newSalt()
-            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
-            val verifier = PlaylistCrypto.newFileKey()
-            val lock = FileLock(
-                salt = Base64.getEncoder().encodeToString(salt),
-                wrappedKey = PlaylistCrypto.wrapKeyWith(kek, verifier),
-                iterations = LOCK_ITERATIONS,
-            )
-            mutex.withLock {
-                val next = _folders.value.map {
-                    if (it.id == folder.id) it.copy(folderLock = lock) else it
-                }
-                _folders.value = next
-                store.saveFolders(next)
-            }
-            return salt to kek
-        }
-        val salt = runCatching { Base64.getDecoder().decode(existing.salt) }.getOrNull() ?: return null
-        val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, existing.iterations)
-        if (PlaylistCrypto.unwrapKeyWith(kek, existing.wrappedKey) == null) return null
+    private fun folderEncryptKey(folder: VideoFolder): Pair<ByteArray, SecretKeySpec>? {
+        val lock = folder.folderLock ?: return null
+        val envelope = lock.kekEnvelope ?: return null
+        val kek = DeviceKeyStore.unwrap(envelope) ?: return null
+        val salt = runCatching { Base64.getDecoder().decode(lock.salt) }.getOrNull() ?: return null
         return salt to kek
     }
 

@@ -3,9 +3,9 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.14.0**（`versionCode = 21`，`versionName = "1.14.0"`，tag `v1.14.0`）
+- 版本 **v1.15.0**（`versionCode = 22`，`versionName = "1.15.0"`，tag `v1.15.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
-- 30 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
+- 31 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
 
 ---
@@ -174,13 +174,13 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 
 ### 9. 文件加密（密码保护，列表锁定密码 + 文件级密钥）
 
-- 加密粒度是**单个视频文件**：列表行的「更多」菜单里可以**加密此文件**；
-  分组头菜单里也可以**加密整个列表**（批量加密所有未加密文件）
-- **密码是列表级的**：每个列表有自己的「锁定密码」，首次加密时设置（之后不可更改）。
-  列表加密、单文件加密、解锁、解除加密输入的都是这个列表锁定密码
-- **密钥是文件级的**：每个加密文件有独立的 fileKey（用列表锁定密码包裹后存在条目上），
-  所以单文件的锁定、删除互不影响；列表加密 = 用列表锁定密码加密列表下所有未加密文件，
-  单文件加密 = 直接使用所属列表的锁定密码加密这一个文件
+- **先设列表密码，再加密**：首次加密前，分组头菜单里先「设置列表密码…」（至少 4 位，双栏确认，
+  设一次即可，之后不可更改）。设置后不用再输密码，就能直接加密
+- **加密免密**：列表有密码后，分组头菜单「加密整个列表」、行菜单「加密此文件」都**直接执行、
+  不再弹密码框**，直接使用列表密码加密；只有**解锁播放 / 解除加密**时才需要输入列表密码
+- 加密粒度是**单个视频文件**：每个文件有独立的 fileKey（用列表密码派生的 KEK 包裹后存在条目上），
+  所以单文件的锁定、删除互不影响；列表加密 = 用列表密码加密列表下所有未加密文件，
+  单文件加密 = 直接加密这一个文件
 - 加密会把视频改写成隐藏的随机名 `.venc` 密文文件并删除原明文（AES-256-CTR），
   文件管理器 / 其他播放器里看不到、也播不了它
 - **删除加密文件不需要解密**：直接删除密文文件即可（列表里的「更多 → 删除」对明文、
@@ -189,13 +189,17 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
   重启应用后回到锁定状态（「锁定全部」也可以随时手动清空）
 - 播放加密视频时通过 `EncryptedVideoDataSource` **边读边解密**：AES-CTR 密钥流支持按字节位置
   随机定位，拖动进度 / 快进不用把整部视频解密到缓存，也不会产生明文缓存文件
-- 密码用 PBKDF2-HMAC-SHA256 派生 KEK 包裹密钥，**密码不保存、无法找回**；
-  批量加密时密码只做一次派生，每把文件密钥用它快速包裹
+- 密码用 PBKDF2-HMAC-SHA256 派生 KEK，**密码本身不保存、无法找回**；KEK 用设备密钥库
+  （AndroidKeyStore 不可导出主密钥）包裹成 `kekEnvelope` 存在列表上，供加密时免密取用，
+  脱离本机无效；解密 / 解锁仍走密码派生 KEK 这条路
 - 解除加密支持单文件（还原该文件的明文）或整个列表（批量还原，一次输密码全部还原）
-- 清单（文件名 / 数量）始终明文可见 —— 文件级加密隐藏的是「内容」，不是列表的存在；
-  列表里的加密文件会标注「已加密」，锁定文件点击即弹解锁
-- 已加密文件在重扫时会被原样保留（密文是隐藏的 `.venc`，扫描器看不见，清单条目不丢）；
-  分组里还有加密文件时不允许移除分组（否则密文失去 lock 记录就永远解不开），需先解除加密或删除
+- **文件列表可直观看到加密状态**：加密文件的缩略图左上角有锁角标，标题旁有「已锁定」/「已加密」
+  徽标（区分本会话是否已解锁）；搜索结果、继续观看、迷你播放条同样带锁角标
+- 清单（文件名 / 数量）始终明文可见 —— 文件级加密隐藏的是「内容」，不是列表的存在
+- 已加密文件在重扫时精确保留：隐藏 `.venc` 扫描器看不见，清单里的加密条目会校验密文仍在磁盘上
+  再接回、按 id / uri 去重，所以加密后重扫既不多出文件也不丢密文条目；
+  **分组里还有加密文件时不允许移除分组**（菜单项置灰、确认按钮禁用，否则密文失去 lock 记录就永远解不开），
+  需先解除加密或删除
 - 加密前会趁明文还在时补齐缺失的时长 / 分辨率（加密后无法再交给系统媒体库取帧，
   列表缩略图退化为占位图标）
 - 旧版（v1.13.0 列表级加密）的数据会在输入密码解锁时自动迁移成文件级结构，
@@ -232,6 +236,7 @@ video/
         │   └── UpdateController.kt     # 检查更新 / 下载 / 调起安装器
         ├── security/
         │   ├── PlaylistCrypto.kt       # AES-256-CTR 文件加密 / AES-256-GCM 密钥包裹 / PBKDF2
+        │   ├── DeviceKeyStore.kt       # AndroidKeyStore 主密钥：包裹列表 KEK，使加密免密、解密仍需密码
         │   ├── EncryptionSession.kt    # 内存会话：按文件保存已解锁的密钥，不落盘
         │   └── EncryptedVideoDataSource.kt # 播放加密视频的流式解密数据源（随机定位，不落明文）
         ├── player/
@@ -292,13 +297,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.14.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.14.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.15.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.15.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.14.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.15.0-release.apk
 ```
 
 ### 签名
@@ -319,14 +324,14 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.14.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.14.0  # 推上去即触发编译
+git tag v1.15.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.15.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
 
 - **GitHub Release**（仅 tag 构建）：自动创建/更新对应 tag 的 Release，并把 APK
-  作为附件挂上去，文件名形如 `QingYing-v1.14.0.apk`
+  作为附件挂上去，文件名形如 `QingYing-v1.15.0.apk`
   （**附件名必须纯 ASCII**：GitHub 会删掉 Release 资源名里的非 ASCII 字符）
 - **Artifact**（tag 与手动触发都有）：名为 `qingying-release-apk`，保留 90 天
 
@@ -362,7 +367,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.14.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.15.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -582,12 +587,13 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
-- **v1.14.0（文件级加密 + 列表锁定密码）**：`:app:compileDebugKotlin -x :app:packageDebugResources` 编译通过；
+- **v1.15.0（加密体验重构 + 列表密码免密加密）**：`:app:compileDebugKotlin -x :app:packageDebugResources` 编译通过；
   沙箱内 AAPT2 `packageDebugResources` 报 `Operation not permitted`，未出完整 APK。
   AES-CTR 随机定位解密算法与 KEK 包裹 / 解包链路（同 salt 批量派生、独立 salt/密码、
   错误密码拒绝、按 salt 缓存批量解密）已用 JVM 模拟测试覆盖不同文件长度 / 偏移 /
-  读取块大小（含非 16 字节对齐位置与末尾部分块）。真机上的 SAF 写权限、创建隐藏 `.venc`
-  文件、ExoPlayer 实际播放与拖动尚未验证
+  读取块大小（含非 16 字节对齐位置与末尾部分块）。设备密钥库包裹 KEK 再用密码派生 KEK
+  解文件密钥的链路与解密路径完全一致。真机上的 AndroidKeyStore 主密钥生成、SAF 写权限、
+  创建隐藏 `.venc` 文件、ExoPlayer 实际播放与拖动尚未验证
 
 **未验证：**
 

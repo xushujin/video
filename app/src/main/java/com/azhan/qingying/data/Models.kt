@@ -69,16 +69,21 @@ data class VideoItem(
 
 /**
  * 加密密码的元数据（列表锁定密码 / 文件密钥包裹共用同一套结构）。
- * 只保存公开的盐值 / 迭代次数与被密码包裹的密钥，密码本身不落盘，也无法找回。
+ * 只保存公开的盐值 / 迭代次数与被包裹的密钥，密码本身不落盘，也无法找回。
  *
- * 作为列表的 [VideoFolder.folderLock] 时，wrappedKey 包裹的是一把随机的「验证密钥」，
- * 仅用于校验输入的锁定密码是否正确，不参与文件加密。
+ * 作为列表的 [VideoFolder.folderLock] 时：
+ * - wrappedKey 包裹的是一把随机的「验证密钥」，仅用于校验输入的锁定密码是否正确；
+ * - kekEnvelope 是用 [com.azhan.qingying.security.DeviceKeyStore] 设备主密钥包裹的 KEK，
+ *   让加密文件可以直接取用 KEK、不必再输一次密码；解密 / 解锁仍走密码派生 KEK。
+ *
+ * 作为单个文件的 [VideoItem.lock] 时，kekEnvelope 为 null，wrappedKey 包裹该文件的 fileKey。
  */
 @Serializable
 data class FileLock(
     val salt: String,
     val wrappedKey: String,
     val iterations: Int = 120_000,
+    val kekEnvelope: String? = null,
 )
 
 /**
