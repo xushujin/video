@@ -12,9 +12,10 @@ import kotlinx.serialization.Serializable
  * @param relPath   原文件相对目录树根的路径，形如 "第一季/01.mp4"；加密后也保持不变，
  *                  还原时按它回到原来的子目录与原文件名
  * @param encrypted 视频文件是否已被 AES-256-CTR 加密
- * @param lock      该文件自己的加密元数据：盐值 / 迭代次数 + 被密码包裹的文件密钥。
- *                  每个文件独立一把密钥，所以可以单独加密、解锁、解除加密、删除，
- *                  互不影响列表里的其他文件
+ * @param lock      该文件自己的密钥包裹信息：wrappedKey 是用**所属列表的锁定密码**
+ *                  包裹的文件 fileKey（salt / iterations 与列表 folderLock 一致）。
+ *                  文件间密钥互相独立，所以单文件锁定、删除互不影响；
+ *                  但解锁 / 加密 / 解除加密输入的都是列表的锁定密码
  */
 @Serializable
 data class VideoItem(
@@ -67,10 +68,11 @@ data class VideoItem(
 }
 
 /**
- * 单个视频文件的加密元数据。只保存公开的盐值 / 迭代次数与被密码包裹的文件密钥，
- * 密码本身不落盘，也无法找回。
+ * 加密密码的元数据（列表锁定密码 / 文件密钥包裹共用同一套结构）。
+ * 只保存公开的盐值 / 迭代次数与被密码包裹的密钥，密码本身不落盘，也无法找回。
  *
- * 每个加密文件一把独立的随机 fileKey；密码可以每个文件各不相同。
+ * 作为列表的 [VideoFolder.folderLock] 时，wrappedKey 包裹的是一把随机的「验证密钥」，
+ * 仅用于校验输入的锁定密码是否正确，不参与文件加密。
  */
 @Serializable
 data class FileLock(
@@ -82,8 +84,11 @@ data class FileLock(
 /**
  * 一个分组 = 用户添加的一个本地文件夹。列表名就是文件夹名（需求 1）。
  *
- * 加密粒度是**文件级**：清单（[videos]）始终明文落盘，每个加密文件在条目上
- * 自带 [VideoItem.lock]，单独解锁 / 解除加密 / 删除都不影响其他文件。
+ * 加密粒度是**文件级**，但密码是**列表级**的：
+ * [folderLock] 是这个列表的锁定密码元数据（salt + 被密码包裹的验证密钥），
+ * 列表下所有加密文件都使用同一个锁定密码 —— 单文件加密 / 解锁 / 解除加密时
+ * 输入的都是它。每个加密文件仍有自己独立的 fileKey（用锁定密码包裹后存在条目上），
+ * 所以单文件锁定、删除依然互不影响。
  *
  * [encrypted] / [lock] / [encryptedVideos] / [encryptedCount] 是**旧版列表级加密**
  * （v1.13.0 之前）的遗留字段：仅用于读取并迁移旧数据，新数据不再写入
@@ -97,6 +102,8 @@ data class VideoFolder(
     val addedAt: Long = 0L,
     val updatedAt: Long = 0L,
     val videos: List<VideoItem> = emptyList(),
+    /** 这个列表的锁定密码元数据；null 表示还没设置过密码。 */
+    val folderLock: FileLock? = null,
     /** 旧版遗留：整个分组曾以列表级方式加密（清单还在 encryptedVideos 密文里）。 */
     val encrypted: Boolean = false,
     val lock: FileLock? = null,

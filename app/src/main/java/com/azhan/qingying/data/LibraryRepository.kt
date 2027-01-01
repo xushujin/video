@@ -438,6 +438,8 @@ class LibraryRepository(
                     if (item.id == folderId) {
                         item.copy(
                             videos = migrated,
+                            // 旧密码直接沿用为列表锁定密码：之后单文件加密 / 解锁都用它
+                            folderLock = legacyLock,
                             encrypted = false,
                             lock = null,
                             encryptedVideos = null,
@@ -460,9 +462,10 @@ class LibraryRepository(
     }
 
     /**
-     * 加密单个视频：改写成隐藏的随机名 `.venc` 密文文件并删除原明文，
-     * 该文件获得独立的 fileKey（用这个密码包裹后存在条目上）。
-     * 列表里的其他文件完全不受影响。
+     * 加密单个视频：改写成隐藏的随机名 `.venc` 密文文件并删除原明文。
+     * 使用**所属列表的锁定密码**：列表还没设过密码时先设置它，设过则验证；
+     * 文件本身获得独立的 fileKey（用锁定密码包裹后存在条目上），
+     * 所以单文件的锁定、删除依然互不影响。
      */
     suspend fun encryptVideo(videoId: String, password: String): CryptoResult {
         val video = findVideo(videoId)
@@ -472,8 +475,11 @@ class LibraryRepository(
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(video.folderId)
-            val salt = PlaylistCrypto.newSalt()
-            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
+            val folder = findFolder(video.folderId)
+                ?: return@withContext CryptoResult.Failed("目录不存在")
+            val (salt, kek) = resolveFolderKek(folder, password)
+                ?: return@withContext CryptoResult.Failed("列表锁定密码错误")
+
             val encrypted = try {
                 _cryptoProgress.value = CryptoProgress(video.folderId, CryptoAction.ENCRYPT, 0, 1, video.fileName)
                 encryptOneFile(video, kek, salt, HashMap())
@@ -490,7 +496,8 @@ class LibraryRepository(
 
     /**
      * 加密整个列表：对目录内（含子目录）所有还没加密的视频逐个加密。
-     * 密码只做一次 PBKDF2 派生，每把文件密钥用它快速包裹（各文件独立，之后可单独操作）。
+     * 使用列表的锁定密码（没设过就先设置），密码只做一次 PBKDF2 派生，
+     * 每把文件密钥用它快速包裹（各文件独立，之后可单独锁定 / 删除）。
      *
      * 中途个别文件失败（例如权限不足）不会丢数据：失败的原文件保持原样，
      * 并在结果里把失败文件名报给用户。
@@ -504,8 +511,8 @@ class LibraryRepository(
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(folderId)
-            val salt = PlaylistCrypto.newSalt()
-            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
+            val (salt, kek) = resolveFolderKek(folder, password)
+                ?: return@withContext CryptoResult.Failed("列表锁定密码错误")
             val parents = HashMap<String, DocumentFile>()
             val updatedIds = ArrayList<String>(targets.size)
             val failed = ArrayList<String>()
@@ -553,7 +560,7 @@ class LibraryRepository(
 
         val lock = video.lock ?: return CryptoResult.Failed("加密信息已损坏")
         val key = withContext(Dispatchers.IO) { unwrapLockKey(lock, password) }
-            ?: return CryptoResult.Failed("密码错误")
+            ?: return CryptoResult.Failed("列表锁定密码错误")
 
         EncryptionSession.register(video.id, key)
         _unlockedVideoIds.value = _unlockedVideoIds.value + video.id
@@ -586,7 +593,7 @@ class LibraryRepository(
         if (!video.encrypted) return CryptoResult.Failed("这个文件没有加密")
         val lock = video.lock ?: return CryptoResult.Failed("加密信息已损坏")
         val key = withContext(Dispatchers.IO) { unwrapLockKey(lock, password) }
-            ?: return CryptoResult.Failed("密码错误")
+            ?: return CryptoResult.Failed("列表锁定密码错误")
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(video.folderId)
@@ -641,7 +648,7 @@ class LibraryRepository(
                             }
                             val key = PlaylistCrypto.unwrapKeyWith(kek, lock.wrappedKey)
                             if (key == null) {
-                                failed.add("${original.fileName}（密码错误）")
+                                failed.add("${original.fileName}（列表密码错误）")
                             } else {
                                 val restored = decryptOneFile(original, key, parents)
                                 applyVideoItem(restored)
@@ -672,6 +679,50 @@ class LibraryRepository(
     private suspend fun findVideo(videoId: String): VideoItem? = mutex.withLock {
         _folders.value.asSequence().flatMap { it.videos.asSequence() }
             .firstOrNull { it.id == videoId }
+    }
+
+    private suspend fun findFolder(folderId: String): VideoFolder? = mutex.withLock {
+        _folders.value.firstOrNull { it.id == folderId }
+    }
+
+    /**
+     * 解析（或在未设置时初始化）列表锁定密码，返回用于包裹文件密钥的 (salt, KEK)。
+     *
+     * - 列表还没设置过密码：用 [password] 初始化 [VideoFolder.folderLock]
+     *   （包裹一把随机验证密钥，仅用于校验密码，不参与文件加密）；
+     * - 已设置过：验证密码，不匹配返回 null（"列表锁定密码错误"）。
+     *
+     * 返回的 KEK 与 folderLock.salt 对应，加密文件时用它包裹每把独立的 fileKey，
+     * 条目上的 lock.salt 与 folderLock.salt 一致 —— 之后单文件解锁 / 解除加密
+     * 输入的同样是这个列表密码。
+     */
+    private suspend fun resolveFolderKek(
+        folder: VideoFolder,
+        password: String,
+    ): Pair<ByteArray, SecretKeySpec>? {
+        val existing = folder.folderLock
+        if (existing == null) {
+            val salt = PlaylistCrypto.newSalt()
+            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
+            val verifier = PlaylistCrypto.newFileKey()
+            val lock = FileLock(
+                salt = Base64.getEncoder().encodeToString(salt),
+                wrappedKey = PlaylistCrypto.wrapKeyWith(kek, verifier),
+                iterations = LOCK_ITERATIONS,
+            )
+            mutex.withLock {
+                val next = _folders.value.map {
+                    if (it.id == folder.id) it.copy(folderLock = lock) else it
+                }
+                _folders.value = next
+                store.saveFolders(next)
+            }
+            return salt to kek
+        }
+        val salt = runCatching { Base64.getDecoder().decode(existing.salt) }.getOrNull() ?: return null
+        val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, existing.iterations)
+        if (PlaylistCrypto.unwrapKeyWith(kek, existing.wrappedKey) == null) return null
+        return salt to kek
     }
 
     /** 把单个条目写回清单（明文落盘，清单里本来就只有文件级元数据）。 */

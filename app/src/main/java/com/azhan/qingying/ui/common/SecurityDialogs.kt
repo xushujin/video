@@ -114,10 +114,19 @@ fun CryptoCoordinator(
     }
 
     ui.request?.let { request ->
+        // 加密请求需要知道列表是否已设置锁定密码：没有 → 弹「设置密码」，有 → 弹「输入密码」
+        val requestFolder = when (request) {
+            is CryptoRequest.EncryptVideo -> folders.firstOrNull { it.id == request.video.folderId }
+            is CryptoRequest.EncryptFolder -> request.folder
+            else -> null
+        }
+        val needsSetup = requestFolder?.folderLock == null
         PasswordDialog(
             request = request,
             busy = ui.busy,
             error = ui.error,
+            needsSetup = needsSetup,
+            folderName = requestFolder?.name,
             onDismiss = ui::close,
             onSubmit = { password ->
                 val current = ui.request ?: return@PasswordDialog
@@ -234,6 +243,8 @@ private fun PasswordDialog(
     request: CryptoRequest,
     busy: Boolean,
     error: String?,
+    needsSetup: Boolean,
+    folderName: String?,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit,
 ) {
@@ -243,9 +254,12 @@ private fun PasswordDialog(
     var localError by remember(request) { mutableStateOf<String?>(null) }
 
     val isEncrypt = request is CryptoRequest.EncryptVideo || request is CryptoRequest.EncryptFolder
+    val listLabel = folderName ?: "所属列表"
     val title = when (request) {
-        is CryptoRequest.EncryptVideo -> "加密「${request.video.title}」"
-        is CryptoRequest.EncryptFolder -> "加密「${request.folder.name}」"
+        is CryptoRequest.EncryptVideo ->
+            if (needsSetup) "设置「$listLabel」的锁定密码" else "加密「${request.video.title}」"
+        is CryptoRequest.EncryptFolder ->
+            if (needsSetup) "设置「${request.folder.name}」的锁定密码" else "加密「${request.folder.name}」"
         is CryptoRequest.UnlockVideo -> "解锁「${request.video.title}」"
         is CryptoRequest.UnlockLegacy -> "解锁「${request.folder.name}」"
         is CryptoRequest.DecryptVideo -> "解除加密「${request.video.title}」"
@@ -253,24 +267,38 @@ private fun PasswordDialog(
     }
     val desc = when (request) {
         is CryptoRequest.EncryptVideo ->
-            "将用 AES-256 把这个视频加密成隐藏的密文文件并删除原明文；" +
-                "密码只属于这一个文件，不会影响列表里的其他文件。\n\n" +
-                "密码不会保存、也无法找回，忘记密码将无法恢复这个视频。"
+            if (needsSetup) {
+                "这个列表还没有锁定密码。设置后，列表里所有加密文件都使用它 —— " +
+                    "之后加密、解锁、解除加密任何文件输入的都是这个密码；" +
+                    "本次将用它加密「${request.video.title}」。\n\n" +
+                    "每个文件仍有独立密钥，单个文件的锁定、删除互不影响。\n\n" +
+                    "密码不会保存、也无法找回，忘记密码将无法恢复加密的文件。"
+            } else {
+                "将用「$listLabel」的锁定密码把这个视频加密成隐藏的密文文件" +
+                    "并删除原明文。\n\n需要输入列表的锁定密码确认。"
+            }
         is CryptoRequest.EncryptFolder ->
-            "将用 AES-256 把列表里的每个视频分别加密成隐藏的密文文件并删除原明文；" +
-                "每个文件有独立密钥，之后可以单独解锁 / 解除加密 / 删除。\n\n" +
-                "密码不会保存、也无法找回，忘记密码将无法恢复这些视频。"
+            if (needsSetup) {
+                "这个列表还没有锁定密码。设置后，列表里所有加密文件都使用它 —— " +
+                    "之后加密、解锁、解除加密任何文件输入的都是这个密码；" +
+                    "本次将用它加密列表里所有还没加密的视频。\n\n" +
+                    "每个文件仍有独立密钥，单个文件的锁定、删除互不影响。\n\n" +
+                    "密码不会保存、也无法找回，忘记密码将无法恢复加密的文件。"
+            } else {
+                "将用「${request.folder.name}」的锁定密码把列表里每个还没加密的视频分别加密" +
+                    "成隐藏的密文文件并删除原明文。\n\n需要输入列表的锁定密码确认。"
+            }
         is CryptoRequest.UnlockVideo ->
-            "输入这个文件的密码解锁后才会播放；列表里的其他文件不受影响。"
+            "输入「$listLabel」的锁定密码解锁这个文件；列表里的其他文件不受影响。"
         is CryptoRequest.UnlockLegacy ->
             "这是旧版（整列表加密）的锁定状态。输入密码解锁后会把列表迁移为按文件加密，" +
-                "迁移不改动磁盘上的密文文件。"
+                "旧密码会沿用为列表锁定密码，迁移不改动磁盘上的密文文件。"
         is CryptoRequest.DecryptVideo ->
             "解除加密会把这个视频还原成原来的文件名和明文，并删除密文文件。\n\n" +
-                "需要输入这个文件的密码确认。"
+                "需要输入所属列表的锁定密码确认。"
         is CryptoRequest.DecryptFolder ->
-            "批量解除加密会把列表里每个加密视频还原成明文。单独设过不同密码的文件会保持加密。\n\n" +
-                "需要输入密码确认。"
+            "批量解除加密会把列表里每个加密视频还原成明文（它们都用列表的锁定密码加密）。\n\n" +
+                "需要输入列表的锁定密码确认。"
     }
 
     AlertDialog(
@@ -290,11 +318,11 @@ private fun PasswordDialog(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy,
                     singleLine = true,
-                    label = { Text(if (isEncrypt) "设置密码（至少 4 位）" else "密码") },
+                    label = { Text(if (isEncrypt && needsSetup) "设置列表锁定密码（至少 4 位）" else if (isEncrypt) "列表锁定密码" else "密码") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 )
-                if (isEncrypt) {
+                if (isEncrypt && needsSetup) {
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = confirm,
@@ -326,7 +354,7 @@ private fun PasswordDialog(
                     if (isEncrypt) {
                         when {
                             pwd.length < 4 -> localError = "密码至少需要 4 位"
-                            pwd != confirm -> localError = "两次输入的密码不一致"
+                            isEncrypt && needsSetup && pwd != confirm -> localError = "两次输入的密码不一致"
                             else -> onSubmit(pwd)
                         }
                     } else if (pwd.isEmpty()) {
@@ -339,7 +367,7 @@ private fun PasswordDialog(
                 Text(
                     text = when {
                         busy -> "处理中…"
-                        isEncrypt -> "开始加密"
+                        isEncrypt -> if (needsSetup) "设置并加密" else "开始加密"
                         else -> when (request) {
                             is CryptoRequest.UnlockVideo, is CryptoRequest.UnlockLegacy -> "解锁"
                             else -> "解除加密"
