@@ -27,6 +27,8 @@ class ThumbnailLoader(private val context: Context) {
     }
 
     suspend fun load(uri: String, widthPx: Int, heightPx: Int): Bitmap? {
+        // 加密视频没有可直接取帧的明文 URI，调用方会传空串，直接退化为占位图标
+        if (uri.isBlank()) return null
         val key = "$uri@${widthPx}x$heightPx"
         cache.get(key)?.let { return it }
         val bitmap = withContext(Dispatchers.IO) { decode(uri, widthPx, heightPx) } ?: return null

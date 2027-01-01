@@ -5,9 +5,13 @@ import kotlinx.serialization.Serializable
 /**
  * 一个视频。所有路径都用 SAF 的 content URI 字符串表示，避免申请任何存储权限。
  *
- * @param id        稳定标识，等于视频文件的 document uri
+ * @param id        稳定标识。扫描时等于视频文件的 document uri；加密后仍保留旧 id，
+ *                  这样播放进度（继续观看）不会因为文件被加密而失效
+ * @param uri       实际播放 / 还原用的 document uri。加密后指向隐藏的 `.venc` 密文文件
  * @param folderId  所属目录（= 目录树 uri），用于反查分组
- * @param relPath   相对目录树根的路径，形如 "第一季/01.mp4"
+ * @param relPath   原文件相对目录树根的路径，形如 "第一季/01.mp4"；加密后也保持不变，
+ *                  还原时按它回到原来的子目录与原文件名
+ * @param encrypted 视频文件是否已被 AES-256-CTR 加密
  */
 @Serializable
 data class VideoItem(
@@ -22,11 +26,15 @@ data class VideoItem(
     val durationMs: Long = 0L,
     val width: Int = 0,
     val height: Int = 0,
+    val encrypted: Boolean = false,
 ) {
     /** 去掉扩展名的显示名。 */
     val title: String get() = fileName.substringBeforeLast('.').trim().ifBlank { fileName }
 
     val ext: String get() = fileName.substringAfterLast('.', "").lowercase()
+
+    /** 加密视频没有可直接交给系统取帧的明文 URI，缩略图退化为占位图标。 */
+    val thumbnailUri: String get() = if (encrypted) "" else uri
 
     /**
      * 搜索匹配：按**文件名 / 相对路径**做忽略大小写的子串匹配。
@@ -55,7 +63,22 @@ data class VideoItem(
 }
 
 /**
+ * 分组（文件夹）的加密元数据。只保存公开的盐值 / 迭代次数与被密码包裹的文件密钥，
+ * 密码本身不落盘，也无法找回。
+ */
+@Serializable
+data class FolderLock(
+    val salt: String,
+    val wrappedKey: String,
+    val iterations: Int = 120_000,
+)
+
+/**
  * 一个分组 = 用户添加的一个本地文件夹。列表名就是文件夹名（需求 1）。
+ *
+ * 加密后的分组落盘时 [videos] 恒为空，视频清单放在 [encryptedVideos] 密文里；
+ * 只有输入正确密码解锁后，内存里的 [videos] 才会被填充。
+ * 锁定时界面、搜索、继续观看里都看不到任何视频名 / 数量 / 时长。
  */
 @Serializable
 data class VideoFolder(
@@ -65,6 +88,10 @@ data class VideoFolder(
     val addedAt: Long = 0L,
     val updatedAt: Long = 0L,
     val videos: List<VideoItem> = emptyList(),
+    val encrypted: Boolean = false,
+    val lock: FolderLock? = null,
+    val encryptedVideos: String? = null,
+    val encryptedCount: Int = 0,
 ) {
     val count: Int get() = videos.size
 
@@ -72,6 +99,9 @@ data class VideoFolder(
 
     val totalDurationMs: Long get() = videos.sumOf { it.durationMs }
 }
+
+/** 是否处于「已加密但还没解锁」的状态（用于界面显示锁图标 / 解锁入口）。 */
+val VideoFolder.isLocked: Boolean get() = encrypted && videos.isEmpty()
 
 /** 单个视频的播放进度，用于「继续观看」。 */
 @Serializable

@@ -36,6 +36,8 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -79,7 +81,11 @@ import com.azhan.qingying.AppContainer
 import com.azhan.qingying.data.PlayProgress
 import com.azhan.qingying.data.VideoFolder
 import com.azhan.qingying.data.VideoItem
+import com.azhan.qingying.data.isLocked
+import com.azhan.qingying.ui.common.CryptoCoordinator
+import com.azhan.qingying.ui.common.CryptoRequest
 import com.azhan.qingying.ui.common.VideoThumbnail
+import com.azhan.qingying.ui.common.rememberCryptoUiState
 import com.azhan.qingying.ui.neu.NeuButton
 import com.azhan.qingying.ui.neu.NeuIconButton
 import com.azhan.qingying.ui.neu.NeuProgress
@@ -116,6 +122,7 @@ fun HomeScreen(
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var pendingRemoval by remember { mutableStateOf<VideoFolder?>(null) }
     var scanning by remember { mutableStateOf(false) }
+    val cryptoUi = rememberCryptoUiState()
 
     // 搜索。用 rememberSaveable 而不是 remember：去设置页再回来时
     // Navigation Compose 会销毁 HOME 的组合，普通 remember 保不住搜索词。
@@ -284,30 +291,53 @@ fun HomeScreen(
                 }
 
                 folders.forEach { folder ->
+                    val locked = folder.isLocked
                     item(key = "folder-${folder.id}") {
                         FolderHeader(
                             folder = folder,
-                            expanded = expanded[folder.id] == true,
+                            expanded = expanded[folder.id] == true && !locked,
                             probing = folder.id in probing,
-                            onToggle = { expanded[folder.id] = expanded[folder.id] != true },
+                            onToggle = {
+                                if (locked) {
+                                    cryptoUi.open(CryptoRequest.Unlock(folder, openAfter = true))
+                                } else {
+                                    expanded[folder.id] = expanded[folder.id] != true
+                                }
+                            },
                             onRescan = {
                                 scope.launch {
                                     val count = container.library.rescan(folder.id)
                                     Toast.makeText(context, "「${folder.name}」共 $count 个视频", Toast.LENGTH_SHORT).show()
                                 }
                             },
+                            onEncrypt = { cryptoUi.open(CryptoRequest.Encrypt(folder)) },
+                            onUnlock = { cryptoUi.open(CryptoRequest.Unlock(folder, openAfter = true)) },
+                            onLock = {
+                                scope.launch {
+                                    val ids = folder.videos.map { it.id }.toSet()
+                                    container.player.removeVideosFromQueue(ids)
+                                    container.library.lockFolder(folder.id)
+                                    container.thumbnails.clear()
+                                    expanded[folder.id] = false
+                                    Toast.makeText(context, "已锁定「${folder.name}」", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onDecrypt = { cryptoUi.open(CryptoRequest.Decrypt(folder)) },
                             onRemove = { pendingRemoval = folder },
                         )
                     }
 
-                    if (expanded[folder.id] == true) {
+                    if (expanded[folder.id] == true && !locked) {
                         // 展开时才去补时长：上千个视频逐个开 MediaMetadataRetriever 太慢，
                         // 放在扫描阶段会让「添加目录」卡住。
                         // 注意：LaunchedEffect 不能直接写在 LazyListScope 的 builder 里
                         //（那里不是 @Composable 上下文），所以借一个零高度的 item 来挂。
-                        item(key = "probe-${folder.id}") {
-                            LaunchedEffect(folder.id) {
-                                container.library.probeDurations(folder.id)
+                        // 加密视频在加密前已趁明文补齐元数据，不再需要探测。
+                        if (!folder.encrypted) {
+                            item(key = "probe-${folder.id}") {
+                                LaunchedEffect(folder.id) {
+                                    container.library.probeDurations(folder.id)
+                                }
                             }
                         }
                         itemsIndexed(folder.videos, key = { _, video -> "v-${video.id}" }) { index, video ->
@@ -352,7 +382,15 @@ fun HomeScreen(
                 TextButton(onClick = {
                     val target = folder
                     pendingRemoval = null
-                    scope.launch { container.library.removeFolder(target.id) }
+                    scope.launch {
+                        val removed = container.library.removeFolder(target.id)
+                        val message = if (removed) {
+                            "已移除「${target.name}」"
+                        } else {
+                            "已加密的目录请先解除加密再移除"
+                        }
+                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    }
                 }) {
                     Text("移除", color = palette.accent)
                 }
@@ -364,6 +402,12 @@ fun HomeScreen(
             },
         )
     }
+
+    CryptoCoordinator(
+        container = container,
+        ui = cryptoUi,
+        onOpenFolder = { id -> expanded[id] = true },
+    )
 }
 
 @Composable
@@ -596,7 +640,7 @@ private fun SearchResultRow(
     ) {
         VideoThumbnail(
             loader = container.thumbnails,
-            uri = video.uri,
+            uri = video.thumbnailUri,
             modifier = Modifier.width(104.dp),
             cornerRadius = 8.dp,
             badge = video.durationMs.takeIf { it > 0 }?.let { formatDuration(it) },
@@ -711,10 +755,15 @@ private fun FolderHeader(
     probing: Boolean,
     onToggle: () -> Unit,
     onRescan: () -> Unit,
+    onEncrypt: () -> Unit,
+    onUnlock: () -> Unit,
+    onLock: () -> Unit,
+    onDecrypt: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
     var menuOpen by remember { mutableStateOf(false) }
+    val locked = folder.isLocked
 
     NeuSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -728,8 +777,12 @@ private fun FolderHeader(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = Icons.Rounded.FolderOpen,
-                contentDescription = null,
+                imageVector = when {
+                    !folder.encrypted -> Icons.Rounded.FolderOpen
+                    locked -> Icons.Rounded.Lock
+                    else -> Icons.Rounded.LockOpen
+                },
+                contentDescription = if (folder.encrypted) "已加密" else null,
                 tint = palette.accent,
                 modifier = Modifier.size(20.dp),
             )
@@ -744,10 +797,19 @@ private fun FolderHeader(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = buildString {
-                        append("${folder.count} 个视频")
-                        if (folder.totalSize > 0) append(" · ${formatSize(folder.totalSize)}")
-                        if (probing) append(" · 正在读取时长…")
+                    text = when {
+                        locked -> "已加密 · 点击输入密码解锁"
+                        folder.encrypted -> buildString {
+                            append("${folder.count} 个视频")
+                            if (folder.totalSize > 0) append(" · ${formatSize(folder.totalSize)}")
+                            if (probing) append(" · 正在读取时长…")
+                            append(" · 已解锁")
+                        }
+                        else -> buildString {
+                            append("${folder.count} 个视频")
+                            if (folder.totalSize > 0) append(" · ${formatSize(folder.totalSize)}")
+                            if (probing) append(" · 正在读取时长…")
+                        }
                     },
                     color = palette.textSecondary,
                     fontSize = 11.sp,
@@ -764,14 +826,52 @@ private fun FolderHeader(
                     )
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(
-                        text = { Text("重新扫描") },
-                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onRescan()
-                        },
-                    )
+                    if (folder.encrypted) {
+                        if (locked) {
+                            DropdownMenuItem(
+                                text = { Text("解锁…") },
+                                leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onUnlock()
+                                },
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("锁定") },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onLock()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("解除加密…") },
+                            leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
+                            onClick = {
+                                menuOpen = false
+                                onDecrypt()
+                            },
+                        )
+                    } else {
+                        DropdownMenuItem(
+                            text = { Text("重新扫描") },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onRescan()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("加密列表…") },
+                            leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onEncrypt()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("移除分组") },
                         leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
@@ -816,7 +916,7 @@ private fun VideoRow(
     ) {
         VideoThumbnail(
             loader = container.thumbnails,
-            uri = video.uri,
+            uri = video.thumbnailUri,
             modifier = Modifier.width(104.dp),
             cornerRadius = 8.dp,
             badge = video.durationMs.takeIf { it > 0 }?.let { formatDuration(it) },
@@ -873,7 +973,7 @@ private fun ResumeCard(
         Column(modifier = Modifier.padding(8.dp)) {
             VideoThumbnail(
                 loader = container.thumbnails,
-                uri = video.uri,
+                uri = video.thumbnailUri,
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 10.dp,
                 badge = video.durationMs.takeIf { it > 0 }?.let { formatDuration(it) },
@@ -931,7 +1031,7 @@ private fun MiniPlayerBar(
             ) {
                 VideoThumbnail(
                     loader = container.thumbnails,
-                    uri = video?.uri.orEmpty(),
+                    uri = video?.thumbnailUri.orEmpty(),
                     modifier = Modifier.width(56.dp),
                     cornerRadius = 6.dp,
                 )

@@ -22,6 +22,7 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.azhan.qingying.data.VideoItem
+import com.azhan.qingying.security.EncryptedMedia
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -453,6 +454,25 @@ class PlaybackController(private val context: Context) {
         stopTicker()
     }
 
+    /**
+     * 分组被加密 / 锁定后，把属于该分组的视频从当前队列摘掉，正在播就停止。
+     * 播放队列始终是「某个分组的整张列表」，所以只要队列里命中了这个分组的视频，
+     * 整条队列都来自它，直接停掉并清空最干净，也避免后续条目再去解密。
+     */
+    fun removeVideosFromQueue(
+        videoIds: Set<String>,
+        notice: String = "加密列表已锁定，播放已停止",
+    ) {
+        if (videoIds.isEmpty()) return
+        val mediaController = controller ?: return
+        val belongs = (0 until mediaController.mediaItemCount).any { index ->
+            mediaController.getMediaItemAt(index).mediaId in videoIds
+        }
+        if (!belongs) return
+        stop()
+        noticeMessage = notice
+    }
+
     // ------------------------------------------------------------ 视频画面
 
     /**
@@ -688,6 +708,20 @@ class PlaybackController(private val context: Context) {
             codecNameOf(error)?.let { append("（解码器：").append(it).append("）") }
         }
 
+        // 加密视频的流式解密失败：锁定 / 密钥丢失 / 密文损坏，单独给一句能看懂的提示
+        val fullText = buildString {
+            append(error.message.orEmpty())
+            append(' ')
+            append(error.cause?.message.orEmpty())
+        }
+        if (fullText.contains("加密列表已锁定") || fullText.contains("不是轻影加密视频")) {
+            return PlaybackErrorInfo(
+                title = "加密视频无法播放",
+                detail = detail,
+                hint = "请回到列表重新解锁后再试；如果密文被改动或损坏，需要输入密码解除加密后重新加密。",
+            )
+        }
+
         if (isAudioTrackFailure(error)) {
             return PlaybackErrorInfo(
                 title = "音频解码失败",
@@ -793,7 +827,9 @@ class PlaybackController(private val context: Context) {
     }
 
     private fun VideoItem.toMediaItem(): MediaItem = MediaItem.Builder()
-        .setUri(uri)
+        // 加密视频用自定义地址交给 EncryptedVideoDataSource 流式解密；mediaId 仍是稳定 id，
+        // 所以「继续观看」的进度、当前播放高亮都不受加密影响。
+        .setUri(if (encrypted) EncryptedMedia.buildUri(folderId, uri) else uri)
         .setMediaId(id)
         .setMediaMetadata(
             MediaMetadata.Builder()

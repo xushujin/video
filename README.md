@@ -3,9 +3,9 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.12.0**（`versionCode = 19`，`versionName = "1.12.0"`，tag `v1.12.0`）
+- 版本 **v1.13.0**（`versionCode = 20`，`versionName = "1.13.0"`，tag `v1.13.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
-- 26 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
+- 30 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
 
 ---
@@ -172,6 +172,24 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 - 每个结束态都留了出口：已是最新 / 检查失败 / 被系统拦住，都能直接再点一次，
   不需要重启应用（v1.8.2 修的就是这个 —— 之前检查成功后按钮会消失）
 
+### 9. 分组加密（密码保护）
+
+- 首页分组卡片（分组头右侧「更多」菜单）里可以**加密列表**：设置密码（至少 4 位）后，
+  目录（含子目录）里的视频文件会被 **AES-256-CTR** 加密成隐藏的随机名 `.venc` 密文文件，
+  原明文文件删除；文件管理器 / 其他播放器里看不到、也播不了这些视频
+- 加密后视频清单本身也用 **AES-256-GCM** 加密后落盘，锁定时应用内看不到任何视频名 /
+  数量 / 时长 / 继续观看 / 搜索结果；密码用 PBKDF2-HMAC-SHA256 派生 KEK 包裹随机文件密钥，
+  **密码不保存、无法找回**
+- 锁定状态下点击分组头会要求输入密码，解锁后才显示列表并允许播放；
+  播放加密视频时通过 `EncryptedVideoDataSource` **边读边解密**：AES-CTR 密钥流支持按字节位置
+  随机定位，拖动进度 / 快进不用把整部视频解密到缓存，也不会产生明文缓存文件；
+  锁定 / 启动时清空内存里的密钥与缩略图缓存
+- 支持随时「锁定」、重新「解锁」、「解除加密」（输入密码把视频还原成原文件名、原子目录和明文）
+- 已加密的列表不允许重新扫描或直接移除，避免密文文件失去密钥；需先解除加密
+- 加密前会趁明文还在时补齐缺失的时长 / 分辨率（加密后无法再交给系统媒体库取帧，
+  列表缩略图退化为占位图标）
+- 说明：文件是真正加密写回的，请务必记住密码；忘记密码将无法恢复这些视频文件
+
 ---
 
 ## 二、工程结构
@@ -194,12 +212,16 @@ video/
         ├── QingYingApp.kt              # 手写依赖容器（唯一的"注入"处）
         ├── MainActivity.kt             # 收口倒计时退出信号
         ├── data/
-        │   ├── Models.kt               # VideoItem / VideoFolder / PlayProgress / AppPrefs
+        │   ├── Models.kt               # VideoItem / VideoFolder / FolderLock / PlayProgress / AppPrefs
         │   ├── VideoStore.kt           # DataStore + JSON（folders / progress / prefs 三个 key）
         │   ├── VideoScanner.kt         # SAF 递归扫描 + 时长分辨率探测
-        │   ├── LibraryRepository.kt    # 分组管理 / 扫描编排 / 播放进度
+        │   ├── LibraryRepository.kt    # 分组管理 / 扫描编排 / 播放进度 / 分组加解密
         │   ├── ThumbnailLoader.kt      # 缩略图取帧 + 内存 LRU
         │   └── UpdateController.kt     # 检查更新 / 下载 / 调起安装器
+        ├── security/
+        │   ├── PlaylistCrypto.kt       # AES-256-CTR 文件加密 / AES-256-GCM 清单加密 / PBKDF2 包裹密钥
+        │   ├── EncryptionSession.kt    # 内存会话：按目录保存已解锁的文件密钥，不落盘
+        │   └── EncryptedVideoDataSource.kt # 播放加密视频的流式解密数据源（随机定位，不落明文）
         ├── player/
         │   ├── PlaybackService.kt      # MediaSessionService（后台播放的载体）
         │   ├── PlaybackController.kt   # MediaController 封装 → Compose state
@@ -209,7 +231,9 @@ video/
         │   ├── AppRoot.kt              # 导航（3 个页面）+ 按页换主题
         │   ├── theme/                  # 三套配色（深色外壳 / 浅色外壳 / 播放页）
         │   ├── neu/Neumorphic.kt       # 拟态设计系统
-        │   ├── common/Thumbnails.kt    # 异步缩略图
+        │   ├── common/
+        │   │   ├── Thumbnails.kt       # 异步缩略图
+        │   │   └── SecurityDialogs.kt  # 加密 / 解锁 / 解除加密弹窗与进度
         │   ├── home/HomeScreen.kt      # 分组列表 + 继续观看 + 迷你播放条
         │   ├── player/
         │   │   ├── PlayerScreen.kt     # 画面 / 横竖屏控件 / 生命周期 / 防熄屏
@@ -256,13 +280,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.12.0-release.apk` | **6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.12.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.13.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.13.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.12.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.13.0-release.apk
 ```
 
 ### 签名
@@ -283,14 +307,14 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.12.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.12.0  # 推上去即触发编译
+git tag v1.13.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.13.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
 
 - **GitHub Release**（仅 tag 构建）：自动创建/更新对应 tag 的 Release，并把 APK
-  作为附件挂上去，文件名形如 `QingYing-v1.12.0.apk`
+  作为附件挂上去，文件名形如 `QingYing-v1.13.0.apk`
   （**附件名必须纯 ASCII**：GitHub 会删掉 Release 资源名里的非 ASCII 字符）
 - **Artifact**（tag 与手动触发都有）：名为 `qingying-release-apk`，保留 90 天
 
@@ -326,7 +350,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.12.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.13.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -457,6 +481,11 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
 - **循环期间「播完当前视频后」的倒计时不会触发** —— 视频永远播不完，这是语义上的必然。
 - **手动横屏依赖 `requestedOrientation`**：平板、折叠屏、分屏模式下 Android 12+
   可能忽略这个请求（系统优先大屏/多窗口布局），此时按键不会生效。
+- **加密分组不支持重新扫描 / 移除**：需先「解除加密」；加密文件是真实替换原文件，
+  **忘记密码无法找回**（应用不保存密码，也没有后门）。
+- **加密 / 解除加密需要写权限并保持应用在前台**：视频文件可能很大，逐文件流式加解密；
+  中途退出不会丢失已失败的文件，但需要重新操作。加密后的视频缩略图用占位图标，
+  因为密文无法交给系统媒体库取帧；时长 / 分辨率在加密前已趁明文补齐。
 
 ---
 
@@ -538,6 +567,11 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
+- **v1.13.0（分组加密）**：`:app:compileDebugKotlin -x :app:packageDebugResources` 编译通过；
+  沙箱内 AAPT2 `packageDebugResources` 报 `Operation not permitted`，未出完整 APK。
+  AES-CTR 随机定位解密算法已用 JVM 模拟测试覆盖不同文件长度 / 偏移 / 读取块大小
+  （含非 16 字节对齐位置与末尾部分块）。真机上的 SAF 写权限、创建隐藏 `.venc` 文件、
+  ExoPlayer 实际播放与拖动尚未验证
 
 **未验证：**
 
@@ -562,6 +596,9 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   另外 `MediaCodecSelector` 只在 prepare 时重新查询，重试链路是否真换掉解码器要真机确认
 - **多音轨切换**：需要一条真的有多条音轨的 MKV / AVI；override 是否立即生效、
   下一条视频是否回到自动选轨，都要真机确认
+- **分组加密完整链路**：真机上设置密码加密 → 文件管理器确认原文件消失且只剩隐藏
+  `.venc` → 锁定后列表 / 搜索 / 继续观看不泄露信息 → 重启后解锁 → 播放 / 拖动进度 →
+  解除加密还原原文件名；以及忘记密码无法恢复的预期提示
 
 建议装机后重点确认这几处：
 

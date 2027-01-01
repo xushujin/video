@@ -5,11 +5,14 @@ import android.app.PendingIntent
 import android.content.Intent
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.azhan.qingying.MainActivity
+import com.azhan.qingying.security.EncryptedVideoDataSource
 
 /**
  * 后台播放服务 —— 需求 2 的实现基础。
@@ -46,8 +49,16 @@ class PlaybackService : MediaSessionService() {
             .setMediaCodecSelector(SwitchableCodecSelector())
             .setEnableDecoderFallback(true)
 
+        // 加密视频的播放地址是自定义的 qingying-enc://，交给 EncryptedVideoDataSource
+        // 边读边解密（AES-CTR 随机定位，不落明文缓存）；普通 content:// / file:// 仍走默认数据源。
+        val dataSourceFactory = DefaultDataSource.Factory(
+            this,
+            EncryptedVideoDataSource.Factory(this),
+        )
+
         val player = ExoPlayer.Builder(this)
             .setRenderersFactory(renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
