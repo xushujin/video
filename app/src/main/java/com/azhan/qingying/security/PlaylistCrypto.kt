@@ -59,20 +59,26 @@ object PlaylistCrypto {
         }
     }
 
-    /** 用密码派生的 KEK 包裹 fileKey，返回 Base64(IV + 密文)。 */
-    fun wrapKey(fileKey: SecretKeySpec, password: CharArray, salt: ByteArray, iterations: Int): String {
-        val kek = deriveKek(password, salt, iterations)
+    /**
+     * 用**已经派生好的** KEK 包裹 fileKey，返回 Base64(IV + 密文)。
+     * 批量加密时密码只做一次 PBKDF2，每把文件密钥用它快速包裹。
+     */
+    fun wrapKeyWith(kek: SecretKeySpec, fileKey: SecretKeySpec): String {
         val payload = gcmEncrypt(fileKey.encoded, kek)
         return Base64.getEncoder().encodeToString(payload)
     }
 
     /** 解开被密码包裹的 fileKey；密码不对 / 数据被篡改时返回 null。 */
-    fun unwrapKey(wrapped: String, password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec? =
-        runCatching {
-            val kek = deriveKek(password, salt, iterations)
-            val raw = gcmDecrypt(Base64.getDecoder().decode(wrapped), kek)
-            SecretKeySpec(raw, "AES")
-        }.getOrNull()
+    fun unwrapKey(wrapped: String, password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec? {
+        val kek = runCatching { deriveKek(password, salt, iterations) }.getOrNull() ?: return null
+        return unwrapKeyWith(kek, wrapped)
+    }
+
+    /** 用已派生的 KEK 解开 fileKey；KEK 不对 / 数据被篡改时返回 null。 */
+    fun unwrapKeyWith(kek: SecretKeySpec, wrapped: String): SecretKeySpec? = runCatching {
+        val raw = gcmDecrypt(Base64.getDecoder().decode(wrapped), kek)
+        SecretKeySpec(raw, "AES")
+    }.getOrNull()
 
     /** 校验加密文件头并取出 16 字节 IV；不是本应用写的密文时返回 null。 */
     fun parseFileHeader(header: ByteArray): ByteArray? {

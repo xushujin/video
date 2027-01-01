@@ -15,28 +15,28 @@ import javax.crypto.spec.IvParameterSpec
 
 /**
  * 加密视频在播放队列里的自定义地址：
- * `qingying-enc://video?folder=<目录树 uri>&src=<密文 content uri>`。
+ * `qingying-enc://video?file=<视频 id>&src=<密文 content uri>`。
  *
- * 地址里只有目录标识和密文位置，不含密钥；密钥在打开时从内存会话
- * [EncryptionSession] 里按目录取，锁定后立即失效。
+ * 地址里只有文件标识和密文位置，不含密钥；密钥在打开时从内存会话
+ * [EncryptionSession] 里按文件取，该文件被锁定后立即失效。
  */
 object EncryptedMedia {
 
     const val SCHEME = "qingying-enc"
     const val HOST = "video"
-    private const val PARAM_FOLDER = "folder"
+    private const val PARAM_FILE = "file"
     private const val PARAM_SRC = "src"
 
-    fun buildUri(folderId: String, encryptedFileUri: String): String =
+    fun buildUri(videoId: String, encryptedFileUri: String): String =
         Uri.Builder()
             .scheme(SCHEME)
             .authority(HOST)
-            .appendQueryParameter(PARAM_FOLDER, folderId)
+            .appendQueryParameter(PARAM_FILE, videoId)
             .appendQueryParameter(PARAM_SRC, encryptedFileUri)
             .build()
             .toString()
 
-    fun folderIdOf(uri: Uri): String? = uri.getQueryParameter(PARAM_FOLDER)
+    fun videoIdOf(uri: Uri): String? = uri.getQueryParameter(PARAM_FILE)
 
     fun sourceUriOf(uri: Uri): String? = uri.getQueryParameter(PARAM_SRC)
 }
@@ -152,12 +152,12 @@ class EncryptedVideoDataSource(private val context: Context) : BaseDataSource(/*
         val parsed = dataSpec.uri
         uri = parsed
         if (parsed.scheme != EncryptedMedia.SCHEME) throw IOException("不支持的加密视频地址")
-        val folderId = EncryptedMedia.folderIdOf(parsed)?.takeIf { it.isNotBlank() }
-            ?: throw IOException("缺少目录标识")
+        val videoId = EncryptedMedia.videoIdOf(parsed)?.takeIf { it.isNotBlank() }
+            ?: throw IOException("缺少文件标识")
         val source = EncryptedMedia.sourceUriOf(parsed)?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
             ?: throw IOException("缺少加密文件地址")
-        val key = EncryptionSession.key(folderId)
-            ?: throw IOException("加密列表已锁定，无法解密播放")
+        val key = EncryptionSession.key(videoId)
+            ?: throw IOException("这个视频已锁定，输入密码解锁后再播放")
 
         val position = dataSpec.position
         if (position < 0L) throw IOException("无效的播放位置")

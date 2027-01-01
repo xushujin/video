@@ -31,14 +31,32 @@ import com.azhan.qingying.data.CryptoAction
 import com.azhan.qingying.data.CryptoProgress
 import com.azhan.qingying.data.CryptoResult
 import com.azhan.qingying.data.VideoFolder
+import com.azhan.qingying.data.VideoItem
 import com.azhan.qingying.ui.theme.LocalNeuPalette
 import kotlinx.coroutines.launch
 
-/** 加密相关弹窗请求。 */
+/** 加密相关弹窗请求。粒度：单个文件 / 整个列表。 */
 sealed interface CryptoRequest {
-    data class Encrypt(val folder: VideoFolder) : CryptoRequest
-    data class Unlock(val folder: VideoFolder, val openAfter: Boolean = false) : CryptoRequest
-    data class Decrypt(val folder: VideoFolder) : CryptoRequest
+    /** 加密单个文件。 */
+    data class EncryptVideo(val video: VideoItem) : CryptoRequest
+
+    /** 批量加密整个列表里所有还没加密的文件。 */
+    data class EncryptFolder(val folder: VideoFolder) : CryptoRequest
+
+    /**
+     * 解锁单个加密文件。[playAfter] 为 true 时，解锁成功后立即用它所在的列表
+     * 作为播放队列从头（或续播位置）开始播放。
+     */
+    data class UnlockVideo(val video: VideoItem, val playAfter: Boolean = false) : CryptoRequest
+
+    /** 解锁旧版（列表级）加密分组，并迁移成文件级结构。 */
+    data class UnlockLegacy(val folder: VideoFolder) : CryptoRequest
+
+    /** 解除单个文件的加密（还原成明文）。 */
+    data class DecryptVideo(val video: VideoItem) : CryptoRequest
+
+    /** 批量解除整个列表的加密。 */
+    data class DecryptFolder(val folder: VideoFolder) : CryptoRequest
 }
 
 /** 首页共用的加密弹窗状态。 */
@@ -75,12 +93,27 @@ fun CryptoCoordinator(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val progress by container.library.cryptoProgress.collectAsState()
+    val folders by container.library.folders.collectAsState()
+    val progressMap by container.library.progress.collectAsState()
+    val prefs by container.library.prefs.collectAsState()
 
     fun toast(message: String) {
         Toast.makeText(context, message, Toast.LENGTH_LONG).show()
     }
 
-    if (progress == null) ui.request?.let { request ->
+    /** 解锁成功后立即播放：队列 = 该文件所在的整个列表，播完自动连播下一集。 */
+    fun playUnlocked(video: VideoItem) {
+        val folder = folders.firstOrNull { it.id == video.folderId } ?: return
+        val index = folder.videos.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+        val startAt = if (prefs.autoResume) {
+            progressMap[video.id]?.takeIf { it.isResumable }?.positionMs ?: 0L
+        } else {
+            0L
+        }
+        container.player.play(folder.videos, index, startAt)
+    }
+
+    ui.request?.let { request ->
         PasswordDialog(
             request = request,
             busy = ui.busy,
@@ -92,12 +125,26 @@ fun CryptoCoordinator(
                 ui.error = null
                 scope.launch {
                     val message: String? = when (current) {
-                        is CryptoRequest.Encrypt -> when (val result = container.library.encryptFolder(current.folder.id, password)) {
+                        is CryptoRequest.EncryptVideo -> when (val result = container.library.encryptVideo(current.video.id, password)) {
+                            is CryptoResult.Encrypted -> {
+                                ui.request = null
+                                // 原明文文件已被密文替换，把它从播放队列里摘掉
+                                container.player.forgetVideo(current.video.id)
+                                container.thumbnails.clear()
+                                "已加密「${current.video.title}」（原文件已替换为密文）"
+                            }
+                            is CryptoResult.Failed -> {
+                                ui.error = result.message
+                                null
+                            }
+                            else -> null
+                        }
+
+                        is CryptoRequest.EncryptFolder -> when (val result = container.library.encryptFolder(current.folder.id, password)) {
                             is CryptoResult.Encrypted -> {
                                 ui.request = null
                                 val ids = current.folder.videos.map { it.id }.toSet()
                                 container.player.removeVideosFromQueue(ids, notice = "列表已加密，播放已停止")
-                                // 内存里还留着明文的缩略图缓存，加密后立刻清掉
                                 container.thumbnails.clear()
                                 if (result.failed.isEmpty()) {
                                     "已加密「${current.folder.name}」，共 ${result.count} 个视频（原文件已替换为密文）"
@@ -112,11 +159,15 @@ fun CryptoCoordinator(
                             else -> null
                         }
 
-                        is CryptoRequest.Unlock -> when (val result = container.library.unlockFolder(current.folder.id, password)) {
+                        is CryptoRequest.UnlockVideo -> when (val result = container.library.unlockVideo(current.video.id, password)) {
                             is CryptoResult.Unlocked -> {
                                 ui.request = null
-                                if (current.openAfter) onOpenFolder(current.folder.id)
-                                "已解锁「${current.folder.name}」，共 ${result.count} 个视频"
+                                if (current.playAfter) {
+                                    playUnlocked(current.video)
+                                    null
+                                } else {
+                                    "已解锁「${current.video.title}」"
+                                }
                             }
                             is CryptoResult.Failed -> {
                                 ui.error = result.message
@@ -125,14 +176,40 @@ fun CryptoCoordinator(
                             else -> null
                         }
 
-                        is CryptoRequest.Decrypt -> when (val result = container.library.decryptFolder(current.folder.id, password)) {
+                        is CryptoRequest.UnlockLegacy -> when (val result = container.library.unlockFolder(current.folder.id, password)) {
+                            is CryptoResult.Unlocked -> {
+                                ui.request = null
+                                onOpenFolder(current.folder.id)
+                                "已解锁「${current.folder.name}」，${result.count} 个加密视频（已迁移为按文件加密）"
+                            }
+                            is CryptoResult.Failed -> {
+                                ui.error = result.message
+                                null
+                            }
+                            else -> null
+                        }
+
+                        is CryptoRequest.DecryptVideo -> when (val result = container.library.decryptVideo(current.video.id, password)) {
+                            is CryptoResult.Decrypted -> {
+                                ui.request = null
+                                container.thumbnails.clear()
+                                "已解除加密「${current.video.title}」，文件已还原为明文"
+                            }
+                            is CryptoResult.Failed -> {
+                                ui.error = result.message
+                                null
+                            }
+                            else -> null
+                        }
+
+                        is CryptoRequest.DecryptFolder -> when (val result = container.library.decryptFolder(current.folder.id, password)) {
                             is CryptoResult.Decrypted -> {
                                 ui.request = null
                                 container.thumbnails.clear()
                                 if (result.failed.isEmpty()) {
                                     "已解除加密「${current.folder.name}」，还原 ${result.count} 个视频"
                                 } else {
-                                    "已还原 ${result.count} 个视频，仍有 ${result.failed.size} 个未还原（列表保持加密）：${result.failed.first()}"
+                                    "已还原 ${result.count} 个视频，${result.failed.size} 个密码不匹配保持加密（如：${result.failed.first()}）"
                                 }
                             }
                             is CryptoResult.Failed -> {
@@ -165,21 +242,35 @@ private fun PasswordDialog(
     var confirm by remember(request) { mutableStateOf("") }
     var localError by remember(request) { mutableStateOf<String?>(null) }
 
-    val isEncrypt = request is CryptoRequest.Encrypt
+    val isEncrypt = request is CryptoRequest.EncryptVideo || request is CryptoRequest.EncryptFolder
     val title = when (request) {
-        is CryptoRequest.Encrypt -> "加密「${request.folder.name}」"
-        is CryptoRequest.Unlock -> "解锁「${request.folder.name}」"
-        is CryptoRequest.Decrypt -> "解除加密「${request.folder.name}」"
+        is CryptoRequest.EncryptVideo -> "加密「${request.video.title}」"
+        is CryptoRequest.EncryptFolder -> "加密「${request.folder.name}」"
+        is CryptoRequest.UnlockVideo -> "解锁「${request.video.title}」"
+        is CryptoRequest.UnlockLegacy -> "解锁「${request.folder.name}」"
+        is CryptoRequest.DecryptVideo -> "解除加密「${request.video.title}」"
+        is CryptoRequest.DecryptFolder -> "解除加密「${request.folder.name}」"
     }
     val desc = when (request) {
-        is CryptoRequest.Encrypt ->
-            "将用 AES-256 加密目录里的视频文件，并把它们改成隐藏的密文文件；" +
-                "原文件名会被隐藏。\n\n密码不会保存、也无法找回，忘记密码将无法恢复这些视频文件。"
-        is CryptoRequest.Unlock ->
-            "输入密码后才会在应用内显示并播放这个加密列表的视频。"
-        is CryptoRequest.Decrypt ->
-            "解除加密会把视频文件还原成原来的文件名和明文并删除密文文件。\n\n" +
-                "需要输入当前密码确认。"
+        is CryptoRequest.EncryptVideo ->
+            "将用 AES-256 把这个视频加密成隐藏的密文文件并删除原明文；" +
+                "密码只属于这一个文件，不会影响列表里的其他文件。\n\n" +
+                "密码不会保存、也无法找回，忘记密码将无法恢复这个视频。"
+        is CryptoRequest.EncryptFolder ->
+            "将用 AES-256 把列表里的每个视频分别加密成隐藏的密文文件并删除原明文；" +
+                "每个文件有独立密钥，之后可以单独解锁 / 解除加密 / 删除。\n\n" +
+                "密码不会保存、也无法找回，忘记密码将无法恢复这些视频。"
+        is CryptoRequest.UnlockVideo ->
+            "输入这个文件的密码解锁后才会播放；列表里的其他文件不受影响。"
+        is CryptoRequest.UnlockLegacy ->
+            "这是旧版（整列表加密）的锁定状态。输入密码解锁后会把列表迁移为按文件加密，" +
+                "迁移不改动磁盘上的密文文件。"
+        is CryptoRequest.DecryptVideo ->
+            "解除加密会把这个视频还原成原来的文件名和明文，并删除密文文件。\n\n" +
+                "需要输入这个文件的密码确认。"
+        is CryptoRequest.DecryptFolder ->
+            "批量解除加密会把列表里每个加密视频还原成明文。单独设过不同密码的文件会保持加密。\n\n" +
+                "需要输入密码确认。"
     }
 
     AlertDialog(
@@ -249,8 +340,10 @@ private fun PasswordDialog(
                     text = when {
                         busy -> "处理中…"
                         isEncrypt -> "开始加密"
-                        request is CryptoRequest.Unlock -> "解锁"
-                        else -> "解除加密"
+                        else -> when (request) {
+                            is CryptoRequest.UnlockVideo, is CryptoRequest.UnlockLegacy -> "解锁"
+                            else -> "解除加密"
+                        }
                     },
                     color = if (busy) palette.textSecondary else palette.accent,
                     fontWeight = FontWeight.SemiBold,

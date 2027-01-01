@@ -34,7 +34,7 @@ data class AddFolderResult(
     val isSuccess: Boolean get() = error == null
 }
 
-/** 分组加密 / 解除加密进度。 */
+/** 加密 / 解除加密进度。 */
 enum class CryptoAction { ENCRYPT, DECRYPT }
 
 data class CryptoProgress(
@@ -53,6 +53,12 @@ sealed interface CryptoResult {
     data class Failed(val message: String) : CryptoResult
 }
 
+/** 删除单个视频文件的结果。 */
+sealed interface DeleteResult {
+    data class Deleted(val title: String, val fileMissing: Boolean = false) : DeleteResult
+    data class Failed(val message: String) : DeleteResult
+}
+
 /**
  * 视频库：目录（分组）与视频清单的唯一入口。
  *
@@ -61,6 +67,10 @@ sealed interface CryptoResult {
  *
  * 内存里保留一份快照（StateFlow）供 UI 直接读，写路径统一过 [mutate] 串行化，
  * 避免「扫描中又点了删除」这类并发写把 DataStore 里的清单冲掉。
+ *
+ * 加密是**文件级**的：每个视频独立加密（`.venc` 密文 + 独立 fileKey + 独立密码包裹），
+ * 可以单独加密 / 解锁 / 解除加密 / 删除；清单始终明文落盘。
+ * 进程重启后所有文件回到锁定状态，输入对应密码解锁后才能播放。
  */
 class LibraryRepository(
     private val context: Context,
@@ -88,6 +98,13 @@ class LibraryRepository(
     private val _cryptoProgress = MutableStateFlow<CryptoProgress?>(null)
     val cryptoProgress: StateFlow<CryptoProgress?> = _cryptoProgress.asStateFlow()
 
+    /**
+     * 当前会话里已解锁的加密视频 id（[EncryptionSession] 的可观察镜像）。
+     * UI 用它判断「这个文件锁着没有」；进程重启后为空 = 全部锁定。
+     */
+    private val _unlockedVideoIds = MutableStateFlow<Set<String>>(emptySet())
+    val unlockedVideoIds: StateFlow<Set<String>> = _unlockedVideoIds.asStateFlow()
+
     private var progressWriteJob: Job? = null
 
     init {
@@ -96,15 +113,18 @@ class LibraryRepository(
         // 不用 collect 持续回流：DataStore 的写是异步的，乐观更新之后
         // 回流可能先送来旧值，把刚写进去的清单盖回去（扫描/补时长时尤其明显）。
         scope.launch {
+            // 启动即锁定：内存里没有任何文件密钥，加密文件都要重新输密码解锁
             EncryptionSession.clear()
-            // 加密分组启动时一律回到锁定状态：视频清单只存在密文里，等用户输入密码再解密到内存
-            _folders.value = store.folders.first().map { folder ->
-                if (folder.encrypted) folder.copy(videos = emptyList()) else folder
-            }
+            _unlockedVideoIds.value = emptySet()
+            _folders.value = store.folders.first()
             _progress.value = store.progress.first()
             _prefs.value = store.prefs.first()
         }
     }
+
+    /** 这个视频是否处于「加密且本会话未解锁」的状态。 */
+    fun isVideoLocked(video: VideoItem): Boolean =
+        video.encrypted && video.id !in _unlockedVideoIds.value
 
     // ------------------------------------------------------------ 目录管理
 
@@ -113,15 +133,6 @@ class LibraryRepository(
         val uriString = treeUri.toString()
         val existing = mutex.withLock { _folders.value.firstOrNull { it.treeUri == uriString } }
         if (existing != null) {
-            if (existing.encrypted) {
-                return@withContext AddFolderResult(
-                    folderId = existing.id,
-                    folderName = existing.name,
-                    addedCount = 0,
-                    alreadyExists = true,
-                    error = "已加密的文件夹请先解除加密后再扫描",
-                )
-            }
             // 顺便补上写权限：老版本只持久化了读权限，重新选择一次目录即可升级
             persistTreePermission(treeUri)
             val added = scanInto(existing.id, treeUri)
@@ -151,18 +162,16 @@ class LibraryRepository(
         AddFolderResult(folderId = folder.id, folderName = name, addedCount = added)
     }
 
-    /** 重扫一个目录：新增文件入库，已删除的从清单里摘掉。 */
+    /** 重扫一个目录：新增文件入库，已删除的从清单里摘掉（已加密的隐藏密文原样保留）。 */
     suspend fun rescan(folderId: String): Int = withContext(Dispatchers.IO) {
         val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
             ?: return@withContext 0
-        if (folder.encrypted) return@withContext 0
         scanInto(folderId, Uri.parse(folder.treeUri))
     }
 
     suspend fun rescanAll(): Int = withContext(Dispatchers.IO) {
         var total = 0
         for (folder in mutex.withLock { _folders.value }) {
-            if (folder.encrypted) continue
             total += scanInto(folder.id, Uri.parse(folder.treeUri))
         }
         total
@@ -170,15 +179,16 @@ class LibraryRepository(
 
     /**
      * 移除目录（只移除分组记录，不删除文件）。
-     * 已加密的目录必须先解除加密，否则密文文件留在手机上再也解不开。
+     * 分组里还有加密文件时必须先解除加密或删除它们 —— 否则密文留在手机上、
+     * 包裹密钥的 lock 记录却随分组一起消失，这些文件就永远解不开了。
      *
-     * @return true 表示已移除；false 表示目录不存在或处于加密状态。
+     * @return true 表示已移除；false 表示目录不存在或还有加密文件。
      */
     suspend fun removeFolder(folderId: String): Boolean = withContext(Dispatchers.IO) {
         val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
             ?: return@withContext false
-        if (folder.encrypted) return@withContext false
-        EncryptionSession.unregister(folderId)
+        if (folder.encryptedVideoCount > 0) return@withContext false
+        EncryptionSession.unregisterAll(folder.videos.map { it.id })
         mutate { list -> list.filterNot { it.id == folderId } }
         runCatching {
             context.contentResolver.releasePersistableUriPermission(
@@ -197,10 +207,64 @@ class LibraryRepository(
     }
 
     /**
+     * 删除单个视频文件（明文、密文都可以直接删 —— 删除不需要解密）。
+     *
+     * 密文被删除后，清单里的对应条目与内存密钥一并清掉；正在播放时由 UI 侧
+     * 先调用 PlaybackController.forgetVideo 把它从队列摘掉。
+     */
+    suspend fun deleteVideo(videoId: String): DeleteResult = withContext(Dispatchers.IO) {
+        val video = mutex.withLock {
+            _folders.value.asSequence().flatMap { it.videos.asSequence() }
+                .firstOrNull { it.id == videoId }
+        } ?: return@withContext DeleteResult.Failed("这个视频已经不在列表里了")
+
+        ensureTreeWritable(video.folderId)
+
+        val document = runCatching { DocumentFile.fromSingleUri(context, Uri.parse(video.uri)) }.getOrNull()
+        if (document == null || !document.exists()) {
+            // 文件本来就不在了：幂等地把清单条目清掉即可
+            removeFromLibrary(video)
+            return@withContext DeleteResult.Deleted(video.title, fileMissing = true)
+        }
+
+        val deleted = try {
+            document.delete()
+        } catch (e: SecurityException) {
+            return@withContext DeleteResult.Failed(
+                "没有删除权限。回到首页重新选择一次这个文件夹（会重新申请读写授权）再试",
+            )
+        } catch (t: Throwable) {
+            return@withContext DeleteResult.Failed(t.message ?: "删除失败")
+        }
+        if (!deleted) {
+            return@withContext DeleteResult.Failed("系统拒绝删除这个文件（可能被其他 App 占用或只读）")
+        }
+
+        removeFromLibrary(video)
+        DeleteResult.Deleted(video.title)
+    }
+
+    private suspend fun removeFromLibrary(video: VideoItem) {
+        EncryptionSession.unregister(video.id)
+        _unlockedVideoIds.value = _unlockedVideoIds.value - video.id
+        mutate { list ->
+            list.map { folder ->
+                if (folder.id == video.folderId) {
+                    folder.copy(videos = folder.videos.filterNot { it.id == video.id })
+                } else {
+                    folder
+                }
+            }
+        }
+        clearProgress(video.id)
+    }
+
+    /**
      * 扫描并覆盖该目录的视频清单。
      *
-     * 保留已有视频的 `durationMs` / `width` / `height` —— 这些是后台探测补上的，
-     * 每次重扫都丢掉的话，用户每重扫一次就要重新等一遍。
+     * - 保留已有视频的 `durationMs` / `width` / `height` —— 后台探测补上的，丢了就得重等；
+     * - **保留已加密的条目**：加密文件在磁盘上是隐藏的 `.venc`，扫描器看不见它们，
+     *   直接覆盖清单会把加密文件丢掉（密文还在磁盘上，却失去了 lock 记录）。
      */
     private suspend fun scanInto(folderId: String, treeUri: Uri): Int {
         val raw = scanner.scan(treeUri)
@@ -209,7 +273,7 @@ class LibraryRepository(
                 .associateBy { it.id }
         }
         val now = System.currentTimeMillis()
-        val videos = raw.map { item ->
+        val scanned = raw.map { item ->
             val old = previous[item.uri.toString()]
             VideoItem(
                 id = item.uri.toString(),
@@ -223,7 +287,11 @@ class LibraryRepository(
                 width = old?.width ?: 0,
                 height = old?.height ?: 0,
             )
-        }.sortedWith(compareBy(NaturalOrder) { it.relPath })
+        }
+        // 隐藏密文扫描不到：把之前就加密的条目原样接回来
+        val encryptedKept = previous.values.filter { it.encrypted }
+        val videos = (scanned + encryptedKept)
+            .sortedWith(compareBy(NaturalOrder) { it.relPath })
 
         mutate { list ->
             list.map { folder ->
@@ -234,12 +302,12 @@ class LibraryRepository(
                 }
             }
         }
-        return videos.size
+        return scanned.size + encryptedKept.size
     }
 
     // ------------------------------------------------------------ 时长探测
 
-    /** 列表展开时调用：给还没探测过时长的视频补上时长与分辨率。 */
+    /** 列表展开时调用：给还没探测过时长的视频补上时长与分辨率（加密文件跳过）。 */
     suspend fun probeDurations(folderId: String) {
         val pending = mutex.withLock {
             _folders.value.firstOrNull { it.id == folderId }
@@ -335,231 +403,337 @@ class LibraryRepository(
         store.savePrefs(next)
     }
 
-    // ------------------------------------------------------------ 分组加密
-
-    fun isUnlocked(folderId: String): Boolean = EncryptionSession.isUnlocked(folderId)
+    // ------------------------------------------------------------ 文件加密（每个视频独立）
 
     /**
-     * 加密一个分组：把目录内（含子目录）每个视频改写成隐藏的随机名 `.venc` 密文文件，
-     * 删除原明文文件，并把视频清单用 fileKey 加密后落盘。
+     * 输入密码解锁一个旧版（列表级）加密分组，并把它迁移成文件级结构。
+     * 旧格式所有文件共用一把 key：迁移时把分组的 lock 原样拆给每个加密文件，
+     * 磁盘上的密文不需要动，之后就能按文件单独解锁 / 解除加密 / 删除。
+     */
+    suspend fun unlockFolder(folderId: String, password: String): CryptoResult {
+        val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
+            ?: return CryptoResult.Failed("目录不存在")
+        if (!folder.encrypted) return CryptoResult.Failed("这个列表没有处于旧版加密锁定状态")
+        val legacyLock = folder.lock ?: return CryptoResult.Failed("加密信息已损坏")
+
+        return withContext(Dispatchers.IO) {
+            var sessionKey: SecretKeySpec? = null
+            val migrated: List<VideoItem> = if (folder.videos.isNotEmpty()) {
+                // 旧「解锁态」残留：清单已是明文，直接迁移结构，不需要密码
+                folder.videos.map { if (it.encrypted) it.copy(lock = legacyLock) else it }
+            } else {
+                val payload = folder.encryptedVideos
+                    ?: return@withContext CryptoResult.Failed("加密数据缺失")
+                val key = unwrapLockKey(legacyLock, password)
+                    ?: return@withContext CryptoResult.Failed("密码错误")
+                val videos = PlaylistCrypto.openVideos(payload, key)
+                    ?: return@withContext CryptoResult.Failed("解密失败，加密数据可能已损坏")
+                sessionKey = key
+                videos.map { if (it.encrypted) it.copy(lock = legacyLock) else it }
+            }
+
+            val encryptedIds = migrated.filter { it.encrypted }.map { it.id }
+            mutex.withLock {
+                val next = _folders.value.map { item ->
+                    if (item.id == folderId) {
+                        item.copy(
+                            videos = migrated,
+                            encrypted = false,
+                            lock = null,
+                            encryptedVideos = null,
+                            encryptedCount = 0,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    } else {
+                        item
+                    }
+                }
+                _folders.value = next
+                store.saveFolders(next)
+            }
+            sessionKey?.let { key ->
+                encryptedIds.forEach { EncryptionSession.register(it, key) }
+                _unlockedVideoIds.value = _unlockedVideoIds.value + encryptedIds.toSet()
+            }
+            CryptoResult.Unlocked(migrated.count { it.encrypted })
+        }
+    }
+
+    /**
+     * 加密单个视频：改写成隐藏的随机名 `.venc` 密文文件并删除原明文，
+     * 该文件获得独立的 fileKey（用这个密码包裹后存在条目上）。
+     * 列表里的其他文件完全不受影响。
+     */
+    suspend fun encryptVideo(videoId: String, password: String): CryptoResult {
+        val video = findVideo(videoId)
+            ?: return CryptoResult.Failed("这个视频已经不在列表里了")
+        if (video.encrypted) return CryptoResult.Failed("这个文件已经加密了")
+        if (password.length < 4) return CryptoResult.Failed("密码至少需要 4 位")
+
+        return withContext(Dispatchers.IO) {
+            ensureTreeWritable(video.folderId)
+            val salt = PlaylistCrypto.newSalt()
+            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
+            val encrypted = try {
+                _cryptoProgress.value = CryptoProgress(video.folderId, CryptoAction.ENCRYPT, 0, 1, video.fileName)
+                encryptOneFile(video, kek, salt, HashMap())
+            } finally {
+                _cryptoProgress.value = null
+            }
+
+            // encryptOneFile 内部已把 fileKey 注册进内存会话，这里只把条目写回清单
+            applyVideoItem(encrypted)
+            _unlockedVideoIds.value = _unlockedVideoIds.value + video.id
+            CryptoResult.Encrypted(1, emptyList())
+        }
+    }
+
+    /**
+     * 加密整个列表：对目录内（含子目录）所有还没加密的视频逐个加密。
+     * 密码只做一次 PBKDF2 派生，每把文件密钥用它快速包裹（各文件独立，之后可单独操作）。
      *
-     * 中途个别文件失败（例如权限不足）不会丢数据：失败的原文件保持原样，分组仍会加密，
+     * 中途个别文件失败（例如权限不足）不会丢数据：失败的原文件保持原样，
      * 并在结果里把失败文件名报给用户。
      */
     suspend fun encryptFolder(folderId: String, password: String): CryptoResult {
         val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
             ?: return CryptoResult.Failed("目录不存在")
-        if (folder.encrypted) return CryptoResult.Failed("这个列表已经加密了")
-        if (folder.videos.isEmpty()) return CryptoResult.Failed("目录里没有可加密的视频")
+        val targets = folder.videos.filter { !it.encrypted }
+        if (targets.isEmpty()) return CryptoResult.Failed("列表里没有可加密的视频")
         if (password.length < 4) return CryptoResult.Failed("密码至少需要 4 位")
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(folderId)
-            val key = PlaylistCrypto.newFileKey()
             val salt = PlaylistCrypto.newSalt()
-            val iterations = LOCK_ITERATIONS
-            val wrapped = PlaylistCrypto.wrapKey(key, password.toCharArray(), salt, iterations)
-            val lock = FolderLock(
-                salt = Base64.getEncoder().encodeToString(salt),
-                wrappedKey = wrapped,
-                iterations = iterations,
-            )
-
-            val videos = folder.videos
+            val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
             val parents = HashMap<String, DocumentFile>()
-            val updated = ArrayList<VideoItem>(videos.size)
+            val updatedIds = ArrayList<String>(targets.size)
             val failed = ArrayList<String>()
-            _cryptoProgress.value = CryptoProgress(folderId, CryptoAction.ENCRYPT, 0, videos.size, "")
+            _cryptoProgress.value = CryptoProgress(folderId, CryptoAction.ENCRYPT, 0, targets.size, "")
             try {
-                videos.forEachIndexed { index, original ->
+                targets.forEachIndexed { index, original ->
                     _cryptoProgress.value = CryptoProgress(
-                        folderId, CryptoAction.ENCRYPT, index, videos.size, original.fileName,
+                        folderId, CryptoAction.ENCRYPT, index, targets.size, original.fileName,
                     )
                     try {
-                        // 加密后无法再让 MediaMetadataRetriever 读密文，时长/分辨率趁明文还在时补齐
-                        var video = original
-                        if (!video.encrypted && video.durationMs <= 0L) {
-                            scanner.probe(Uri.parse(video.uri))?.let { probe ->
-                                if (probe.durationMs > 0L) {
-                                    video = video.copy(
-                                        durationMs = probe.durationMs,
-                                        width = probe.width,
-                                        height = probe.height,
-                                    )
-                                }
-                            }
-                        }
-                        updated.add(encryptVideoFile(video, key, parents))
+                        val encrypted = encryptOneFile(original, kek, salt, parents)
+                        applyVideoItem(encrypted)
+                        updatedIds += encrypted.id
                     } catch (c: CancellationException) {
                         throw c
                     } catch (t: Throwable) {
-                        updated.add(original)
                         failed.add("${original.fileName}（${t.message ?: "加密失败"}）")
                     }
                     _cryptoProgress.value = CryptoProgress(
-                        folderId, CryptoAction.ENCRYPT, index + 1, videos.size, original.fileName,
+                        folderId, CryptoAction.ENCRYPT, index + 1, targets.size, original.fileName,
                     )
                 }
-
-                if (updated.none { it.encrypted }) {
-                    return@withContext CryptoResult.Failed(
-                        "加密失败：${failed.firstOrNull() ?: "没有文件被加密"}"
-                    )
-                }
-
-                EncryptionSession.register(folderId, key)
-                val sealed = PlaylistCrypto.sealVideos(updated, key)
-                val now = System.currentTimeMillis()
-                mutex.withLock {
-                    val next = _folders.value.map { item ->
-                        if (item.id == folderId) {
-                            item.copy(
-                                videos = updated,
-                                encrypted = true,
-                                lock = lock,
-                                encryptedVideos = sealed,
-                                encryptedCount = updated.size,
-                                updatedAt = now,
-                            )
-                        } else {
-                            item
-                        }
-                    }
-                    _folders.value = next
-                    store.saveFolders(redactForStorage(next))
-                }
-                CryptoResult.Encrypted(updated.count { it.encrypted }, failed)
             } finally {
                 _cryptoProgress.value = null
             }
-        }
-    }
 
-    /** 输入密码解锁列表：只把视频清单解密到内存，不改动磁盘上的密文文件。 */
-    suspend fun unlockFolder(folderId: String, password: String): CryptoResult {
-        val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
-            ?: return CryptoResult.Failed("目录不存在")
-        if (!folder.encrypted) return CryptoResult.Failed("这个列表没有加密")
-        if (folder.videos.isNotEmpty()) return CryptoResult.Unlocked(folder.videos.size)
-
-        return withContext(Dispatchers.IO) {
-            val lock = folder.lock ?: return@withContext CryptoResult.Failed("加密信息已损坏")
-            val key = unwrapLockKey(lock, password)
-                ?: return@withContext CryptoResult.Failed("密码错误")
-            val payload = folder.encryptedVideos
-                ?: return@withContext CryptoResult.Failed("加密数据缺失")
-            val videos = PlaylistCrypto.openVideos(payload, key)
-                ?: return@withContext CryptoResult.Failed("解密失败，加密数据可能已损坏")
-
-            EncryptionSession.register(folderId, key)
-            mutex.withLock {
-                _folders.value = _folders.value.map { item ->
-                    if (item.id == folderId) item.copy(videos = videos) else item
-                }
+            if (updatedIds.isEmpty()) {
+                CryptoResult.Failed("加密失败：${failed.firstOrNull() ?: "没有文件被加密"}")
+            } else {
+                _unlockedVideoIds.value = _unlockedVideoIds.value + updatedIds.toSet()
+                CryptoResult.Encrypted(updatedIds.size, failed)
             }
-            CryptoResult.Unlocked(videos.size)
-        }
-    }
-
-    /** 立即锁定：清掉内存里的视频清单与密钥；流式解密没有明文缓存需要清理。 */
-    suspend fun lockFolder(folderId: String) {
-        val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } } ?: return
-        if (!folder.encrypted) return
-        EncryptionSession.unregister(folderId)
-        mutex.withLock {
-            val next = _folders.value.map { item ->
-                if (item.id == folderId) item.copy(videos = emptyList()) else item
-            }
-            _folders.value = next
-            store.saveFolders(redactForStorage(next))
         }
     }
 
     /**
-     * 解除加密：输入密码后把每个加密视频还原回原来的子目录与文件名，并删除密文文件。
-     * 全部还原成功后移除加密信息，目录恢复成普通明文分组。
+     * 解锁单个加密视频：输入这个文件自己的密码，把 fileKey 放进内存会话。
+     * 不改动磁盘上的密文；其他文件的锁定状态不受影响。
+     */
+    suspend fun unlockVideo(videoId: String, password: String): CryptoResult {
+        val video = findVideo(videoId)
+            ?: return CryptoResult.Failed("这个视频已经不在列表里了")
+        if (!video.encrypted) return CryptoResult.Failed("这个文件没有加密")
+        if (video.id in _unlockedVideoIds.value) return CryptoResult.Unlocked(1)
+
+        val lock = video.lock ?: return CryptoResult.Failed("加密信息已损坏")
+        val key = withContext(Dispatchers.IO) { unwrapLockKey(lock, password) }
+            ?: return CryptoResult.Failed("密码错误")
+
+        EncryptionSession.register(video.id, key)
+        _unlockedVideoIds.value = _unlockedVideoIds.value + video.id
+        return CryptoResult.Unlocked(1)
+    }
+
+    /** 锁定单个文件：清掉内存里这把密钥，播放立即失效（密文文件不动）。 */
+    suspend fun lockVideo(videoId: String) {
+        EncryptionSession.unregister(videoId)
+        _unlockedVideoIds.value = _unlockedVideoIds.value - videoId
+    }
+
+    /** 锁定整个列表：清掉该分组所有已解锁文件的密钥。 */
+    suspend fun lockFolder(folderId: String) {
+        val ids = mutex.withLock {
+            _folders.value.firstOrNull { it.id == folderId }
+                ?.videos.orEmpty().filter { it.encrypted }.map { it.id }
+        }
+        EncryptionSession.unregisterAll(ids)
+        _unlockedVideoIds.value = _unlockedVideoIds.value - ids.toSet()
+    }
+
+    /**
+     * 解除单个文件的加密：输入这个文件的密码，把密文还原成原文件名、原子目录的明文，
+     * 并删除密文文件。其他文件不受影响。
+     */
+    suspend fun decryptVideo(videoId: String, password: String): CryptoResult {
+        val video = findVideo(videoId)
+            ?: return CryptoResult.Failed("这个视频已经不在列表里了")
+        if (!video.encrypted) return CryptoResult.Failed("这个文件没有加密")
+        val lock = video.lock ?: return CryptoResult.Failed("加密信息已损坏")
+        val key = withContext(Dispatchers.IO) { unwrapLockKey(lock, password) }
+            ?: return CryptoResult.Failed("密码错误")
+
+        return withContext(Dispatchers.IO) {
+            ensureTreeWritable(video.folderId)
+            _cryptoProgress.value = CryptoProgress(video.folderId, CryptoAction.DECRYPT, 0, 1, video.fileName)
+            val restored = try {
+                decryptOneFile(video, key, HashMap())
+            } finally {
+                _cryptoProgress.value = null
+            }
+            applyVideoItem(restored)
+            EncryptionSession.unregister(videoId)
+            _unlockedVideoIds.value = _unlockedVideoIds.value - videoId
+            CryptoResult.Decrypted(1, emptyList())
+        }
+    }
+
+    /**
+     * 解除整个列表的加密：把所有加密视频逐个还原成明文。
+     * 密码不匹配的文件（该分组里曾单独设过不同密码）会留在失败列表里，保持加密。
      */
     suspend fun decryptFolder(folderId: String, password: String): CryptoResult {
         val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
             ?: return CryptoResult.Failed("目录不存在")
-        if (!folder.encrypted) return CryptoResult.Failed("这个列表没有加密")
-        val lock = folder.lock ?: return CryptoResult.Failed("加密信息已损坏")
-        val key = unwrapLockKey(lock, password)
-            ?: return CryptoResult.Failed("密码错误")
+        val targets = folder.videos.filter { it.encrypted }
+        if (targets.isEmpty()) return CryptoResult.Failed("列表里没有已加密的视频")
 
         return withContext(Dispatchers.IO) {
             ensureTreeWritable(folderId)
-            val videos = folder.videos.ifEmpty {
-                val payload = folder.encryptedVideos
-                    ?: return@withContext CryptoResult.Failed("加密数据缺失")
-                PlaylistCrypto.openVideos(payload, key)
-                    ?: return@withContext CryptoResult.Failed("解密失败，加密数据可能已损坏")
-            }
-            EncryptionSession.register(folderId, key)
-
             val parents = HashMap<String, DocumentFile>()
-            val out = ArrayList<VideoItem>(videos.size)
+            val restoredIds = ArrayList<String>(targets.size)
             val failed = ArrayList<String>()
-            _cryptoProgress.value = CryptoProgress(folderId, CryptoAction.DECRYPT, 0, videos.size, "")
+            // 同一把密码 + 同一个 salt 只做一次 PBKDF2：批量加密的文件共享 salt，
+            // 单独加密过的文件各有自己的 salt，按 salt 缓存派生结果
+            val kekCache = HashMap<String, SecretKeySpec>()
+            _cryptoProgress.value = CryptoProgress(folderId, CryptoAction.DECRYPT, 0, targets.size, "")
             try {
-                videos.forEachIndexed { index, video ->
+                targets.forEachIndexed { index, original ->
                     _cryptoProgress.value = CryptoProgress(
-                        folderId, CryptoAction.DECRYPT, index, videos.size, video.fileName,
+                        folderId, CryptoAction.DECRYPT, index, targets.size, original.fileName,
                     )
                     try {
-                        out.add(decryptVideoFile(video, key, parents))
+                        val lock = original.lock
+                        if (lock == null) {
+                            failed.add("${original.fileName}（加密信息已损坏）")
+                        } else {
+                            val kek = kekCache.getOrPut(lock.salt) {
+                                PlaylistCrypto.deriveKek(
+                                    password.toCharArray(),
+                                    Base64.getDecoder().decode(lock.salt),
+                                    lock.iterations,
+                                )
+                            }
+                            val key = PlaylistCrypto.unwrapKeyWith(kek, lock.wrappedKey)
+                            if (key == null) {
+                                failed.add("${original.fileName}（密码错误）")
+                            } else {
+                                val restored = decryptOneFile(original, key, parents)
+                                applyVideoItem(restored)
+                                restoredIds += restored.id
+                            }
+                        }
                     } catch (c: CancellationException) {
                         throw c
                     } catch (t: Throwable) {
-                        out.add(video)
-                        failed.add("${video.fileName}（${t.message ?: "解密失败"}）")
+                        failed.add("${original.fileName}（${t.message ?: "解密失败"}）")
                     }
                     _cryptoProgress.value = CryptoProgress(
-                        folderId, CryptoAction.DECRYPT, index + 1, videos.size, video.fileName,
+                        folderId, CryptoAction.DECRYPT, index + 1, targets.size, original.fileName,
                     )
-                }
-
-                val leftEncrypted = out.any { it.encrypted }
-                mutex.withLock {
-                    val now = System.currentTimeMillis()
-                    val next = _folders.value.map { item ->
-                        if (item.id != folderId) {
-                            item
-                        } else if (!leftEncrypted) {
-                            item.copy(
-                                videos = out,
-                                encrypted = false,
-                                lock = null,
-                                encryptedVideos = null,
-                                encryptedCount = 0,
-                                updatedAt = now,
-                            )
-                        } else {
-                            item.copy(
-                                videos = out,
-                                encryptedVideos = PlaylistCrypto.sealVideos(out, key),
-                                encryptedCount = out.size,
-                                updatedAt = now,
-                            )
-                        }
-                    }
-                    _folders.value = next
-                    store.saveFolders(redactForStorage(next))
-                }
-
-                if (!leftEncrypted) {
-                    EncryptionSession.unregister(folderId)
-                    CryptoResult.Decrypted(out.size, failed)
-                } else {
-                    CryptoResult.Decrypted(out.count { !it.encrypted }, failed)
                 }
             } finally {
                 _cryptoProgress.value = null
             }
+
+            EncryptionSession.unregisterAll(restoredIds)
+            _unlockedVideoIds.value = _unlockedVideoIds.value - restoredIds.toSet()
+            CryptoResult.Decrypted(restoredIds.size, failed)
         }
     }
 
-    private fun unwrapLockKey(lock: FolderLock, password: String): SecretKeySpec? = runCatching {
+    // ------------------------------------------------------------ 加密内部实现
+
+    private suspend fun findVideo(videoId: String): VideoItem? = mutex.withLock {
+        _folders.value.asSequence().flatMap { it.videos.asSequence() }
+            .firstOrNull { it.id == videoId }
+    }
+
+    /** 把单个条目写回清单（明文落盘，清单里本来就只有文件级元数据）。 */
+    private suspend fun applyVideoItem(updated: VideoItem) {
+        mutate { list ->
+            list.map { folder ->
+                if (folder.id != updated.folderId) {
+                    folder
+                } else {
+                    folder.copy(
+                        videos = folder.videos.map { if (it.id == updated.id) updated else it },
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 加密一个文件（不改清单，返回带 lock 的新条目）。
+     * 时长 / 分辨率趁明文还在时补齐 —— 加密后 MediaMetadataRetriever 读不了密文。
+     * [kek] 必须是用 [salt] + 密码派生的（解锁时会按 lock.salt 重新派生同一个 KEK）；
+     * 每把文件密钥独立随机，再用 [kek] 快速包裹（GCM，不需要重新跑 PBKDF2）。
+     */
+    private suspend fun encryptOneFile(
+        original: VideoItem,
+        kek: SecretKeySpec,
+        salt: ByteArray,
+        parents: MutableMap<String, DocumentFile>,
+    ): VideoItem {
+        var video = original
+        if (video.durationMs <= 0L) {
+            scanner.probe(Uri.parse(video.uri))?.let { probe ->
+                if (probe.durationMs > 0L) {
+                    video = video.copy(
+                        durationMs = probe.durationMs,
+                        width = probe.width,
+                        height = probe.height,
+                    )
+                }
+            }
+        }
+        val fileKey = PlaylistCrypto.newFileKey()
+        val wrapped = PlaylistCrypto.wrapKeyWith(kek, fileKey)
+        val lock = FileLock(
+            salt = Base64.getEncoder().encodeToString(salt),
+            wrappedKey = wrapped,
+            iterations = LOCK_ITERATIONS,
+        )
+        val encrypted = encryptVideoFile(video, fileKey, parents)
+        EncryptionSession.register(video.id, fileKey)
+        return encrypted.copy(lock = lock)
+    }
+
+    /** 解密一个文件（不改清单，返回还原后的条目）。 */
+    private fun decryptOneFile(
+        video: VideoItem,
+        key: SecretKeySpec,
+        parents: MutableMap<String, DocumentFile>,
+    ): VideoItem = decryptVideoFile(video, key, parents)
+
+    private fun unwrapLockKey(lock: FileLock, password: String): SecretKeySpec? = runCatching {
         val salt = Base64.getDecoder().decode(lock.salt)
         PlaylistCrypto.unwrapKey(lock.wrappedKey, password.toCharArray(), salt, lock.iterations)
     }.getOrNull()
@@ -674,6 +848,7 @@ class LibraryRepository(
                 fileName = actualName,
                 relPath = newRel,
                 encrypted = false,
+                lock = null,
             )
         } catch (t: Throwable) {
             runCatching { doc.delete() }
@@ -700,34 +875,12 @@ class LibraryRepository(
 
     // ------------------------------------------------------------ 内部
 
-    /** 串行化所有对清单的写入：改内存快照 → 落盘。 */
+    /** 串行化所有对清单的写入：改内存快照 → 落盘。清单始终明文。 */
     private suspend fun mutate(transform: (List<VideoFolder>) -> List<VideoFolder>) {
         mutex.withLock {
             val next = transform(_folders.value)
             _folders.value = next
-            store.saveFolders(redactForStorage(next))
-        }
-    }
-
-    /**
-     * 写盘前脱敏：加密分组永远不把明文视频清单写入 DataStore。
-     * 已解锁且有视频时先用 fileKey 重新加密清单，再清空 videos 字段；
-     * 已锁定（内存里没有密钥）时只保留原有密文。
-     */
-    private fun redactForStorage(list: List<VideoFolder>): List<VideoFolder> = list.map { folder ->
-        if (!folder.encrypted) {
-            folder
-        } else {
-            val key = EncryptionSession.key(folder.id)
-            if (key != null && folder.videos.isNotEmpty()) {
-                folder.copy(
-                    videos = emptyList(),
-                    encryptedVideos = PlaylistCrypto.sealVideos(folder.videos, key),
-                    encryptedCount = folder.videos.size,
-                )
-            } else {
-                folder.copy(videos = emptyList())
-            }
+            store.saveFolders(next)
         }
     }
 

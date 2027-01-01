@@ -78,10 +78,11 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.azhan.qingying.AppContainer
+import com.azhan.qingying.data.DeleteResult
 import com.azhan.qingying.data.PlayProgress
 import com.azhan.qingying.data.VideoFolder
 import com.azhan.qingying.data.VideoItem
-import com.azhan.qingying.data.isLocked
+import com.azhan.qingying.data.isLegacyLocked
 import com.azhan.qingying.ui.common.CryptoCoordinator
 import com.azhan.qingying.ui.common.CryptoRequest
 import com.azhan.qingying.ui.common.VideoThumbnail
@@ -117,12 +118,35 @@ fun HomeScreen(
     val progress by container.library.progress.collectAsState()
     val prefs by container.library.prefs.collectAsState()
     val probing by container.library.probing.collectAsState()
+    val unlockedIds by container.library.unlockedVideoIds.collectAsState()
 
     // 展开状态：默认折叠，点分组头展开
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var pendingRemoval by remember { mutableStateOf<VideoFolder?>(null) }
+    var pendingDelete by remember { mutableStateOf<VideoItem?>(null) }
     var scanning by remember { mutableStateOf(false) }
     val cryptoUi = rememberCryptoUiState()
+
+    /** 文件级锁定：加密了但本会话还没输入密码。 */
+    fun isVideoLocked(video: VideoItem): Boolean =
+        video.encrypted && video.id !in unlockedIds
+
+    /** 播放一个（已解锁 / 未加密的）视频；锁定文件先弹解锁，成功后由 Coordinator 播放。 */
+    fun playOrUnlock(video: VideoItem, folder: VideoFolder?, onOpenPlayer: () -> Unit) {
+        if (isVideoLocked(video)) {
+            cryptoUi.open(CryptoRequest.UnlockVideo(video, playAfter = true))
+            return
+        }
+        val queue = folder?.videos ?: listOf(video)
+        val index = queue.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
+        val startAt = if (prefs.autoResume) {
+            progress[video.id]?.takeIf { it.isResumable }?.positionMs ?: 0L
+        } else {
+            0L
+        }
+        container.player.play(queue, index, startAt)
+        onOpenPlayer()
+    }
 
     // 搜索。用 rememberSaveable 而不是 remember：去设置页再回来时
     // Navigation Compose 会销毁 HOME 的组合，普通 remember 保不住搜索词。
@@ -233,19 +257,9 @@ fun HomeScreen(
                                 query = q,
                                 progress = progress[hit.video.id],
                                 autoResume = prefs.autoResume,
+                                locked = isVideoLocked(hit.video),
                                 playing = container.player.currentVideoId == hit.video.id,
-                                onClick = {
-                                    val index = hit.folder.videos
-                                        .indexOfFirst { it.id == hit.video.id }
-                                        .coerceAtLeast(0)
-                                    val startAt = if (prefs.autoResume) {
-                                        progress[hit.video.id]?.takeIf { it.isResumable }?.positionMs ?: 0L
-                                    } else {
-                                        0L
-                                    }
-                                    container.player.play(hit.folder.videos, index, startAt)
-                                    onOpenPlayer()
-                                },
+                                onClick = { playOrUnlock(hit.video, hit.folder, onOpenPlayer) },
                             )
                         }
                     }
@@ -271,13 +285,8 @@ fun HomeScreen(
                                     container = container,
                                     video = video,
                                     progress = item,
-                                    onClick = {
-                                        val folder = folders.firstOrNull { it.id == video.folderId }
-                                        val queue = folder?.videos ?: listOf(video)
-                                        val index = queue.indexOfFirst { it.id == video.id }.coerceAtLeast(0)
-                                        container.player.play(queue, index, item.positionMs)
-                                        onOpenPlayer()
-                                    },
+                                    locked = isVideoLocked(video),
+                                    onClick = { playOrUnlock(video, folders.firstOrNull { it.id == video.folderId }, onOpenPlayer) },
                                 )
                             }
                         }
@@ -291,15 +300,15 @@ fun HomeScreen(
                 }
 
                 folders.forEach { folder ->
-                    val locked = folder.isLocked
+                    val legacyLocked = folder.isLegacyLocked
                     item(key = "folder-${folder.id}") {
                         FolderHeader(
                             folder = folder,
-                            expanded = expanded[folder.id] == true && !locked,
+                            expanded = expanded[folder.id] == true && !legacyLocked,
                             probing = folder.id in probing,
                             onToggle = {
-                                if (locked) {
-                                    cryptoUi.open(CryptoRequest.Unlock(folder, openAfter = true))
+                                if (legacyLocked) {
+                                    cryptoUi.open(CryptoRequest.UnlockLegacy(folder))
                                 } else {
                                     expanded[folder.id] = expanded[folder.id] != true
                                 }
@@ -310,30 +319,29 @@ fun HomeScreen(
                                     Toast.makeText(context, "「${folder.name}」共 $count 个视频", Toast.LENGTH_SHORT).show()
                                 }
                             },
-                            onEncrypt = { cryptoUi.open(CryptoRequest.Encrypt(folder)) },
-                            onUnlock = { cryptoUi.open(CryptoRequest.Unlock(folder, openAfter = true)) },
-                            onLock = {
+                            onEncryptAll = { cryptoUi.open(CryptoRequest.EncryptFolder(folder)) },
+                            onUnlockLegacy = { cryptoUi.open(CryptoRequest.UnlockLegacy(folder)) },
+                            onLockAll = {
                                 scope.launch {
-                                    val ids = folder.videos.map { it.id }.toSet()
+                                    val ids = folder.videos.filter { it.encrypted }.map { it.id }.toSet()
                                     container.player.removeVideosFromQueue(ids)
                                     container.library.lockFolder(folder.id)
-                                    container.thumbnails.clear()
                                     expanded[folder.id] = false
-                                    Toast.makeText(context, "已锁定「${folder.name}」", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "已锁定「${folder.name}」的全部加密文件", Toast.LENGTH_SHORT).show()
                                 }
                             },
-                            onDecrypt = { cryptoUi.open(CryptoRequest.Decrypt(folder)) },
+                            onDecryptAll = { cryptoUi.open(CryptoRequest.DecryptFolder(folder)) },
                             onRemove = { pendingRemoval = folder },
                         )
                     }
 
-                    if (expanded[folder.id] == true && !locked) {
+                    if (expanded[folder.id] == true && !legacyLocked) {
                         // 展开时才去补时长：上千个视频逐个开 MediaMetadataRetriever 太慢，
                         // 放在扫描阶段会让「添加目录」卡住。
                         // 注意：LaunchedEffect 不能直接写在 LazyListScope 的 builder 里
                         //（那里不是 @Composable 上下文），所以借一个零高度的 item 来挂。
                         // 加密视频在加密前已趁明文补齐元数据，不再需要探测。
-                        if (!folder.encrypted) {
+                        if (folder.videos.any { !it.encrypted }) {
                             item(key = "probe-${folder.id}") {
                                 LaunchedEffect(folder.id) {
                                     container.library.probeDurations(folder.id)
@@ -346,16 +354,20 @@ fun HomeScreen(
                                 video = video,
                                 progress = progress[video.id],
                                 autoResume = prefs.autoResume,
+                                locked = isVideoLocked(video),
                                 playing = container.player.currentVideoId == video.id,
-                                onClick = {
-                                    val startAt = if (prefs.autoResume) {
-                                        progress[video.id]?.takeIf { it.isResumable }?.positionMs ?: 0L
-                                    } else {
-                                        0L
+                                onClick = { playOrUnlock(video, folder, onOpenPlayer) },
+                                onEncrypt = { cryptoUi.open(CryptoRequest.EncryptVideo(video)) },
+                                onUnlock = { cryptoUi.open(CryptoRequest.UnlockVideo(video, playAfter = true)) },
+                                onLock = {
+                                    scope.launch {
+                                        container.player.forgetVideo(video.id)
+                                        container.library.lockVideo(video.id)
+                                        Toast.makeText(context, "已锁定「${video.title}」", Toast.LENGTH_SHORT).show()
                                     }
-                                    container.player.play(folder.videos, index, startAt)
-                                    onOpenPlayer()
                                 },
+                                onDecrypt = { cryptoUi.open(CryptoRequest.DecryptVideo(video)) },
+                                onDelete = { pendingDelete = video },
                             )
                         }
                     }
@@ -377,7 +389,16 @@ fun HomeScreen(
             titleContentColor = palette.textPrimary,
             textContentColor = palette.textSecondary,
             title = { Text("移除「${folder.name}」？") },
-            text = { Text("只会从列表里移除这个分组，不会删除手机上的任何文件。") },
+            text = {
+                Text(
+                    if (folder.encryptedVideoCount > 0) {
+                        "列表里还有 ${folder.encryptedVideoCount} 个加密视频。移除分组后密文会留在手机上、" +
+                            "却再也解不开 —— 请先解除加密或删除这些文件。"
+                    } else {
+                        "只会从列表里移除这个分组，不会删除手机上的任何文件。"
+                    },
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     val target = folder
@@ -387,7 +408,7 @@ fun HomeScreen(
                         val message = if (removed) {
                             "已移除「${target.name}」"
                         } else {
-                            "已加密的目录请先解除加密再移除"
+                            "列表里还有加密视频，请先解除加密或删除后再移除分组"
                         }
                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                     }
@@ -397,6 +418,48 @@ fun HomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingRemoval = null }) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            },
+        )
+    }
+
+    pendingDelete?.let { video ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = palette.surface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("删除「${video.title}」？") },
+            text = {
+                Text(
+                    if (video.encrypted) {
+                        "将直接删除手机上的加密密文文件（不需要解密），并从列表移除；此操作无法恢复。"
+                    } else {
+                        "将从手机上删除这个视频文件，并从列表移除；此操作无法恢复。"
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = video
+                    pendingDelete = null
+                    scope.launch {
+                        when (val result = container.library.deleteVideo(target.id)) {
+                            is DeleteResult.Deleted -> {
+                                container.player.forgetVideo(target.id)
+                                val extra = if (result.fileMissing) "（文件本来就不在了，已清理列表记录）" else ""
+                                Toast.makeText(context, "已删除「${target.title}」$extra", Toast.LENGTH_SHORT).show()
+                            }
+                            is DeleteResult.Failed -> Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }) {
+                    Text("删除", color = palette.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
                     Text("取消", color = palette.textSecondary)
                 }
             },
@@ -614,6 +677,7 @@ private fun NoResultState(query: String) {
 /**
  * 搜索结果行。与 [VideoRow] 的区别：多一行「所属文件夹」，标题里高亮命中片段。
  * 播放队列仍是该视频所在的整个文件夹，所以播完会自动连播同目录的下一集。
+ * 锁定的加密文件同样能搜到（文件级加密不隐藏文件名），点击先解锁。
  */
 @Composable
 private fun SearchResultRow(
@@ -623,6 +687,7 @@ private fun SearchResultRow(
     query: String,
     progress: PlayProgress?,
     autoResume: Boolean,
+    locked: Boolean,
     playing: Boolean,
     onClick: () -> Unit,
 ) {
@@ -664,6 +729,7 @@ private fun SearchResultRow(
                         ?.let { append(" / $it") }
                     append(" · ${video.ext.uppercase()}")
                     if (video.size > 0) append(" · ${formatSize(video.size)}")
+                    if (locked) append(" · 已锁定")
                 },
                 color = palette.textSecondary,
                 fontSize = 11.sp,
@@ -674,6 +740,14 @@ private fun SearchResultRow(
                 Spacer(Modifier.height(5.dp))
                 NeuProgress(progress = fraction, height = 3.dp)
             }
+        }
+        if (locked) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = "已锁定",
+                tint = palette.textSecondary,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }
@@ -755,15 +829,18 @@ private fun FolderHeader(
     probing: Boolean,
     onToggle: () -> Unit,
     onRescan: () -> Unit,
-    onEncrypt: () -> Unit,
-    onUnlock: () -> Unit,
-    onLock: () -> Unit,
-    onDecrypt: () -> Unit,
+    onEncryptAll: () -> Unit,
+    onUnlockLegacy: () -> Unit,
+    onLockAll: () -> Unit,
+    onDecryptAll: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
     var menuOpen by remember { mutableStateOf(false) }
-    val locked = folder.isLocked
+    val legacyLocked = folder.isLegacyLocked
+    val encryptedCount = folder.encryptedVideoCount
+    // 有已解锁的加密文件时才提供「锁定全部」
+    val hasUnlockedEncrypted = folder.videos.any { it.encrypted }
 
     NeuSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -778,11 +855,11 @@ private fun FolderHeader(
         ) {
             Icon(
                 imageVector = when {
-                    !folder.encrypted -> Icons.Rounded.FolderOpen
-                    locked -> Icons.Rounded.Lock
-                    else -> Icons.Rounded.LockOpen
+                    legacyLocked -> Icons.Rounded.Lock
+                    encryptedCount > 0 -> Icons.Rounded.LockOpen
+                    else -> Icons.Rounded.FolderOpen
                 },
-                contentDescription = if (folder.encrypted) "已加密" else null,
+                contentDescription = if (encryptedCount > 0 || legacyLocked) "含加密视频" else null,
                 tint = palette.accent,
                 modifier = Modifier.size(20.dp),
             )
@@ -798,16 +875,11 @@ private fun FolderHeader(
                 )
                 Text(
                     text = when {
-                        locked -> "已加密 · 点击输入密码解锁"
-                        folder.encrypted -> buildString {
-                            append("${folder.count} 个视频")
-                            if (folder.totalSize > 0) append(" · ${formatSize(folder.totalSize)}")
-                            if (probing) append(" · 正在读取时长…")
-                            append(" · 已解锁")
-                        }
+                        legacyLocked -> "旧版加密 · 点击输入密码解锁迁移"
                         else -> buildString {
                             append("${folder.count} 个视频")
                             if (folder.totalSize > 0) append(" · ${formatSize(folder.totalSize)}")
+                            if (encryptedCount > 0) append(" · $encryptedCount 个已加密")
                             if (probing) append(" · 正在读取时长…")
                         }
                     },
@@ -826,49 +898,52 @@ private fun FolderHeader(
                     )
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    if (folder.encrypted) {
-                        if (locked) {
-                            DropdownMenuItem(
-                                text = { Text("解锁…") },
-                                leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    onUnlock()
-                                },
-                            )
-                        } else {
-                            DropdownMenuItem(
-                                text = { Text("锁定") },
-                                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    onLock()
-                                },
-                            )
-                        }
+                    if (legacyLocked) {
                         DropdownMenuItem(
-                            text = { Text("解除加密…") },
-                            leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
+                            text = { Text("解锁（旧版加密）…") },
+                            leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
                             onClick = {
                                 menuOpen = false
-                                onDecrypt()
+                                onUnlockLegacy()
                             },
                         )
                     } else {
+                        if (folder.videos.any { !it.encrypted }) {
+                            DropdownMenuItem(
+                                text = { Text("加密整个列表…") },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onEncryptAll()
+                                },
+                            )
+                        }
+                        if (encryptedCount > 0) {
+                            if (hasUnlockedEncrypted) {
+                                DropdownMenuItem(
+                                    text = { Text("锁定全部") },
+                                    leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                                    onClick = {
+                                        menuOpen = false
+                                        onLockAll()
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("解除加密整个列表…") },
+                                leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    menuOpen = false
+                                    onDecryptAll()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("重新扫描") },
                             leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
                             onClick = {
                                 menuOpen = false
                                 onRescan()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("加密列表…") },
-                            leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
-                            onClick = {
-                                menuOpen = false
-                                onEncrypt()
                             },
                         )
                     }
@@ -893,17 +968,28 @@ private fun FolderHeader(
     }
 }
 
+/**
+ * 列表里的一行视频。行尾一个「更多」按钮提供文件级操作：
+ * 加密 / 解锁 / 锁定 / 解除加密 / 删除 —— 每个文件独立，互不影响其他文件。
+ */
 @Composable
 private fun VideoRow(
     container: AppContainer,
     video: VideoItem,
     progress: PlayProgress?,
     autoResume: Boolean,
+    locked: Boolean,
     playing: Boolean,
     onClick: () -> Unit,
+    onEncrypt: () -> Unit,
+    onUnlock: () -> Unit,
+    onLock: () -> Unit,
+    onDecrypt: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
     val fraction = if (autoResume) progress?.fraction ?: 0f else 0f
+    var menuOpen by remember { mutableStateOf(false) }
 
     Row(
         modifier = Modifier
@@ -940,6 +1026,7 @@ private fun VideoRow(
                     video.qualityLabel?.let { append(" · $it") }
                     if (video.size > 0) append(" · ${formatSize(video.size)}")
                     if (video.modified > 0) append(" · ${formatDate(video.modified)}")
+                    if (video.encrypted) append(if (locked) " · 已加密，点击解锁" else " · 已加密")
                 },
                 color = palette.textSecondary,
                 fontSize = 11.sp,
@@ -951,6 +1038,81 @@ private fun VideoRow(
                 NeuProgress(progress = fraction, height = 3.dp)
             }
         }
+
+        if (locked) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = "已锁定",
+                tint = palette.textSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+
+        Box {
+            NeuIconButton(onClick = { menuOpen = true }, size = 32.dp, elevation = 3.dp) {
+                Icon(
+                    Icons.Rounded.MoreVert,
+                    contentDescription = "更多操作",
+                    tint = palette.textSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                if (!video.encrypted) {
+                    DropdownMenuItem(
+                        text = { Text("加密此文件…") },
+                        leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onEncrypt()
+                        },
+                    )
+                } else if (locked) {
+                    DropdownMenuItem(
+                        text = { Text("解锁…") },
+                        leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onUnlock()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("解除加密…") },
+                        leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
+                        onClick = {
+                            menuOpen = false
+                            onDecrypt()
+                        },
+                    )
+                } else {
+                    DropdownMenuItem(
+                        text = { Text("锁定") },
+                        leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onLock()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("解除加密…") },
+                        leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
+                        onClick = {
+                            menuOpen = false
+                            onDecrypt()
+                        },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("删除") },
+                    leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onDelete()
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -959,6 +1121,7 @@ private fun ResumeCard(
     container: AppContainer,
     video: VideoItem,
     progress: PlayProgress,
+    locked: Boolean,
     onClick: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
@@ -991,7 +1154,7 @@ private fun ResumeCard(
             NeuProgress(progress = progress.fraction, height = 3.dp)
             Spacer(Modifier.height(3.dp))
             Text(
-                text = "看到 ${formatDuration(progress.positionMs)}",
+                text = if (locked) "已锁定 · 点击解锁" else "看到 ${formatDuration(progress.positionMs)}",
                 color = palette.textSecondary,
                 fontSize = 10.sp,
             )

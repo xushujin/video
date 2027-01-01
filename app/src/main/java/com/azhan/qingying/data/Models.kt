@@ -7,11 +7,14 @@ import kotlinx.serialization.Serializable
  *
  * @param id        稳定标识。扫描时等于视频文件的 document uri；加密后仍保留旧 id，
  *                  这样播放进度（继续观看）不会因为文件被加密而失效
- * @param uri       实际播放 / 还原用的 document uri。加密后指向隐藏的 `.venc` 密文文件
+ * @param uri       实际播放 / 还原 / 删除用的 document uri。加密后指向隐藏的 `.venc` 密文文件
  * @param folderId  所属目录（= 目录树 uri），用于反查分组
  * @param relPath   原文件相对目录树根的路径，形如 "第一季/01.mp4"；加密后也保持不变，
  *                  还原时按它回到原来的子目录与原文件名
  * @param encrypted 视频文件是否已被 AES-256-CTR 加密
+ * @param lock      该文件自己的加密元数据：盐值 / 迭代次数 + 被密码包裹的文件密钥。
+ *                  每个文件独立一把密钥，所以可以单独加密、解锁、解除加密、删除，
+ *                  互不影响列表里的其他文件
  */
 @Serializable
 data class VideoItem(
@@ -27,6 +30,7 @@ data class VideoItem(
     val width: Int = 0,
     val height: Int = 0,
     val encrypted: Boolean = false,
+    val lock: FileLock? = null,
 ) {
     /** 去掉扩展名的显示名。 */
     val title: String get() = fileName.substringBeforeLast('.').trim().ifBlank { fileName }
@@ -63,11 +67,13 @@ data class VideoItem(
 }
 
 /**
- * 分组（文件夹）的加密元数据。只保存公开的盐值 / 迭代次数与被密码包裹的文件密钥，
+ * 单个视频文件的加密元数据。只保存公开的盐值 / 迭代次数与被密码包裹的文件密钥，
  * 密码本身不落盘，也无法找回。
+ *
+ * 每个加密文件一把独立的随机 fileKey；密码可以每个文件各不相同。
  */
 @Serializable
-data class FolderLock(
+data class FileLock(
     val salt: String,
     val wrappedKey: String,
     val iterations: Int = 120_000,
@@ -76,9 +82,12 @@ data class FolderLock(
 /**
  * 一个分组 = 用户添加的一个本地文件夹。列表名就是文件夹名（需求 1）。
  *
- * 加密后的分组落盘时 [videos] 恒为空，视频清单放在 [encryptedVideos] 密文里；
- * 只有输入正确密码解锁后，内存里的 [videos] 才会被填充。
- * 锁定时界面、搜索、继续观看里都看不到任何视频名 / 数量 / 时长。
+ * 加密粒度是**文件级**：清单（[videos]）始终明文落盘，每个加密文件在条目上
+ * 自带 [VideoItem.lock]，单独解锁 / 解除加密 / 删除都不影响其他文件。
+ *
+ * [encrypted] / [lock] / [encryptedVideos] / [encryptedCount] 是**旧版列表级加密**
+ * （v1.13.0 之前）的遗留字段：仅用于读取并迁移旧数据，新数据不再写入
+ * （解锁旧分组时会转换成文件级结构，见 LibraryRepository）。
  */
 @Serializable
 data class VideoFolder(
@@ -88,8 +97,9 @@ data class VideoFolder(
     val addedAt: Long = 0L,
     val updatedAt: Long = 0L,
     val videos: List<VideoItem> = emptyList(),
+    /** 旧版遗留：整个分组曾以列表级方式加密（清单还在 encryptedVideos 密文里）。 */
     val encrypted: Boolean = false,
-    val lock: FolderLock? = null,
+    val lock: FileLock? = null,
     val encryptedVideos: String? = null,
     val encryptedCount: Int = 0,
 ) {
@@ -98,10 +108,15 @@ data class VideoFolder(
     val totalSize: Long get() = videos.sumOf { it.size }
 
     val totalDurationMs: Long get() = videos.sumOf { it.durationMs }
+
+    /** 分组里还有多少个加密文件（新旧结构都按条目统计）。 */
+    val encryptedVideoCount: Int get() = videos.count { it.encrypted }
 }
 
-/** 是否处于「已加密但还没解锁」的状态（用于界面显示锁图标 / 解锁入口）。 */
-val VideoFolder.isLocked: Boolean get() = encrypted && videos.isEmpty()
+/**
+ * 旧版列表级加密的锁定态：清单还在密文里，需要输入密码解锁并迁移成文件级结构。
+ */
+val VideoFolder.isLegacyLocked: Boolean get() = encrypted && videos.isEmpty()
 
 /** 单个视频的播放进度，用于「继续观看」。 */
 @Serializable

@@ -455,13 +455,13 @@ class PlaybackController(private val context: Context) {
     }
 
     /**
-     * 分组被加密 / 锁定后，把属于该分组的视频从当前队列摘掉，正在播就停止。
+     * 分组被批量锁定后，把属于该分组的视频从当前队列摘掉，正在播就停止。
      * 播放队列始终是「某个分组的整张列表」，所以只要队列里命中了这个分组的视频，
      * 整条队列都来自它，直接停掉并清空最干净，也避免后续条目再去解密。
      */
     fun removeVideosFromQueue(
         videoIds: Set<String>,
-        notice: String = "加密列表已锁定，播放已停止",
+        notice: String = "列表已锁定，播放已停止",
     ) {
         if (videoIds.isEmpty()) return
         val mediaController = controller ?: return
@@ -471,6 +471,29 @@ class PlaybackController(private val context: Context) {
         if (!belongs) return
         stop()
         noticeMessage = notice
+    }
+
+    /**
+     * 单个文件被删除 / 锁定后把它从当前队列摘掉。
+     * 如果删的正好是正在播的那条，先暂停再摘 —— 否则 Media3 会自动接着播下一集；
+     * 摘掉后重新同步位置，别把新条目的时长留成 0。
+     */
+    fun forgetVideo(videoId: String) {
+        val mediaController = controller ?: return
+        val wasCurrent = currentVideoId == videoId
+        if (wasCurrent) runCatching { mediaController.pause() }
+        for (index in 0 until mediaController.mediaItemCount) {
+            if (mediaController.getMediaItemAt(index).mediaId == videoId) {
+                runCatching { mediaController.removeMediaItem(index) }
+                break
+            }
+        }
+        if (wasCurrent) {
+            currentVideoId = mediaController.currentMediaItem?.mediaId
+            positionMs = mediaController.currentPosition.coerceAtLeast(0L)
+            durationMs = mediaController.duration.takeIf { it > 0 } ?: 0L
+        }
+        syncQueueFlags()
     }
 
     // ------------------------------------------------------------ 视频画面
@@ -708,17 +731,17 @@ class PlaybackController(private val context: Context) {
             codecNameOf(error)?.let { append("（解码器：").append(it).append("）") }
         }
 
-        // 加密视频的流式解密失败：锁定 / 密钥丢失 / 密文损坏，单独给一句能看懂的提示
+        // 加密视频的流式解密失败：该文件被锁定 / 密钥丢失 / 密文损坏，单独给一句能看懂的提示
         val fullText = buildString {
             append(error.message.orEmpty())
             append(' ')
             append(error.cause?.message.orEmpty())
         }
-        if (fullText.contains("加密列表已锁定") || fullText.contains("不是轻影加密视频")) {
+        if (fullText.contains("已锁定") || fullText.contains("不是轻影加密视频")) {
             return PlaybackErrorInfo(
                 title = "加密视频无法播放",
                 detail = detail,
-                hint = "请回到列表重新解锁后再试；如果密文被改动或损坏，需要输入密码解除加密后重新加密。",
+                hint = "请回到列表解锁这个文件后再试；如果密文被改动或损坏，需要输入密码解除加密后重新加密。",
             )
         }
 
@@ -827,9 +850,9 @@ class PlaybackController(private val context: Context) {
     }
 
     private fun VideoItem.toMediaItem(): MediaItem = MediaItem.Builder()
-        // 加密视频用自定义地址交给 EncryptedVideoDataSource 流式解密；mediaId 仍是稳定 id，
-        // 所以「继续观看」的进度、当前播放高亮都不受加密影响。
-        .setUri(if (encrypted) EncryptedMedia.buildUri(folderId, uri) else uri)
+        // 加密视频用自定义地址交给 EncryptedVideoDataSource 流式解密（密钥按文件在内存会话里查）；
+        // mediaId 仍是稳定 id，所以「继续观看」的进度、当前播放高亮都不受加密影响。
+        .setUri(if (encrypted) EncryptedMedia.buildUri(id, uri) else uri)
         .setMediaId(id)
         .setMediaMetadata(
             MediaMetadata.Builder()
