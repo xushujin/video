@@ -3,7 +3,6 @@ package com.azhan.qingying.security
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
-import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -47,14 +46,17 @@ object DeviceKeyStore {
         return keyStore.getKey(ALIAS, null) as SecretKey
     }
 
-    /** 用设备主密钥包裹 KEK，返回 Base64(IV + 密文 + tag)。 */
-    fun wrap(kek: ByteArray): String {
-        val iv = ByteArray(GCM_IV_SIZE).also { SecureRandom().nextBytes(it) }
+    /** 用设备主密钥包裹 KEK，返回 Base64(IV + 密文 + tag)；密钥库不可用时返回 null（不崩溃）。 */
+    fun wrap(kek: ByteArray): String? = runCatching {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.ENCRYPT_MODE, masterKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            // AndroidKeyStore 生成的密钥默认要求随机 IV：加密时不能由调用方传入 IV
+            // （传 GCMParameterSpec 会抛 InvalidAlgorithmParameterException 导致闪退），
+            // 必须让 Cipher 自己生成随机 IV，再取 cipher.iv 一起保存。
+            init(Cipher.ENCRYPT_MODE, masterKey())
         }
-        return Base64.getEncoder().encodeToString(iv + cipher.doFinal(kek))
-    }
+        val iv = cipher.iv
+        Base64.getEncoder().encodeToString(iv + cipher.doFinal(kek))
+    }.getOrNull()
 
     /** 解开 kekEnvelope 还原 KEK；解不开（换机 / 数据损坏）返回 null。 */
     fun unwrap(envelope: String): SecretKeySpec? = runCatching {

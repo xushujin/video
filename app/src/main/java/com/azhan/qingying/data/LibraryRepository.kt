@@ -54,6 +54,12 @@ sealed interface CryptoResult {
     data class Decrypted(val count: Int, val failed: List<String>) : CryptoResult
     /** 列表密码已设置成功（此时还没加密任何文件）。 */
     data object PasswordSet : CryptoResult
+    /** 锁定列表完成：新加密了 [newlyEncrypted] 个，列表现在共有 [totalEncrypted] 个加密文件。 */
+    data class Locked(
+        val newlyEncrypted: Int,
+        val failed: List<String>,
+        val totalEncrypted: Int,
+    ) : CryptoResult
     data class Failed(val message: String) : CryptoResult
 }
 
@@ -538,11 +544,13 @@ class LibraryRepository(
         return withContext(Dispatchers.IO) {
             val salt = PlaylistCrypto.newSalt()
             val kek = PlaylistCrypto.deriveKek(password.toCharArray(), salt, LOCK_ITERATIONS)
+            val envelope = DeviceKeyStore.wrap(kek.encoded)
+                ?: return@withContext CryptoResult.Failed("无法使用设备密钥库保存密钥，请稍后重试")
             val lock = FileLock(
                 salt = Base64.getEncoder().encodeToString(salt),
                 wrappedKey = PlaylistCrypto.wrapKeyWith(kek, PlaylistCrypto.newFileKey()),
                 iterations = LOCK_ITERATIONS,
-                kekEnvelope = DeviceKeyStore.wrap(kek.encoded),
+                kekEnvelope = envelope,
             )
             mutate { list ->
                 list.map { if (it.id == folderId) it.copy(folderLock = lock) else it }
@@ -702,6 +710,36 @@ class LibraryRepository(
                 CryptoResult.Encrypted(updatedIds.size, failed)
             }
         }
+    }
+
+    /**
+     * 一键锁定列表：不管列表里的文件当前是否已经加密，都把整个列表置为锁定状态。
+     * - 还没加密的视频：用列表密码（免密）逐个加密成密文；
+     * - 已加密的视频：清掉本会话的解锁密钥，重新变回「已锁定」。
+     * 只要列表设过密码就能用，不需要再输入密码。
+     */
+    suspend fun lockList(folderId: String): CryptoResult {
+        val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
+            ?: return CryptoResult.Failed("目录不存在")
+        if (folder.folderLock == null) return CryptoResult.Failed("请先设置密码")
+        val plainCount = folder.videos.count { !it.encrypted }
+        var newlyEncrypted = 0
+        var failed: List<String> = emptyList()
+        if (plainCount > 0) {
+            when (val result = encryptFolder(folderId)) {
+                is CryptoResult.Encrypted -> {
+                    newlyEncrypted = result.count
+                    failed = result.failed
+                }
+                is CryptoResult.Failed -> return result
+                else -> Unit
+            }
+        }
+        lockFolder(folderId)
+        val totalEncrypted = mutex.withLock {
+            _folders.value.firstOrNull { it.id == folderId }?.encryptedVideoCount ?: 0
+        }
+        return CryptoResult.Locked(newlyEncrypted, failed, totalEncrypted)
     }
 
     /**

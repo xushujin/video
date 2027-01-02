@@ -3,7 +3,7 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.16.0**（`versionCode = 23`，`versionName = "1.16.0"`，tag `v1.16.0`）
+- 版本 **v1.17.0**（`versionCode = 24`，`versionName = "1.17.0"`，tag `v1.17.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
 - 31 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
@@ -174,10 +174,12 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 
 ### 9. 文件加密（密码保护，列表锁定密码 + 文件级密钥）
 
-- **先设列表密码，再加密**：首次加密前，分组头菜单里先「设置列表密码…」（至少 4 位，双栏确认，
-  设一次即可，之后不可更改）。设置后不用再输密码，就能直接加密
-- **加密免密**：列表有密码后，分组头菜单「加密整个列表」、行菜单「加密此文件」都**直接执行、
+- **先设密码，再加密**：首次加密前，分组头菜单里先「设置密码」（至少 4 位，双栏确认，
+  设一次即可，之后不可更改）。设置后不用再输密码，就能直接加密 / 锁定列表
+- **加密免密**：列表有密码后，分组头菜单「锁定列表」、行菜单「加密此文件」都**直接执行、
   不再弹密码框**，直接使用列表密码加密；只有**解锁播放 / 解除加密**时才需要输入列表密码
+- **一键锁定列表**：「锁定列表」不管列表下文件当前是否已加密都能用 —— 未加密的视频先加密成密文，
+  已加密的清除会话密钥重新回到「已锁定」，之后整个列表都处于锁定态
 - 加密粒度是**单个视频文件**：每个文件有独立的 fileKey（用列表密码派生的 KEK 包裹后存在条目上），
   所以单文件的锁定、删除互不影响；列表加密 = 用列表密码加密列表下所有未加密文件，
   单文件加密 = 直接加密这一个文件
@@ -186,7 +188,7 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 - **删除加密文件不需要解密**：直接删除密文文件即可（列表里的「更多 → 删除」对明文、
   密文都可用）；这也是按文件加密最大的好处 —— 不用为了删一个文件解除整个列表的加密
 - 锁定的文件点击时要求输入**列表锁定密码**，解锁后才播放；解锁只在本次运行内有效，
-  重启应用后回到锁定状态（「锁定全部」也可以随时手动清空）
+  重启应用后回到锁定状态（「锁定列表」也可以随时手动清空并重新锁定）
 - 播放加密视频时通过 `EncryptedVideoDataSource` **边读边解密**：AES-CTR 密钥流支持按字节位置
   随机定位，拖动进度 / 快进不用把整部视频解密到缓存，也不会产生明文缓存文件
 - 密码用 PBKDF2-HMAC-SHA256 派生 KEK，**密码本身不保存、无法找回**；KEK 用设备密钥库
@@ -304,13 +306,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.16.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.16.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.17.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.17.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.16.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.17.0-release.apk
 ```
 
 ### 签名
@@ -331,14 +333,14 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.16.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.16.0  # 推上去即触发编译
+git tag v1.17.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.17.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
 
 - **GitHub Release**（仅 tag 构建）：自动创建/更新对应 tag 的 Release，并把 APK
-  作为附件挂上去，文件名形如 `QingYing-v1.16.0.apk`
+  作为附件挂上去，文件名形如 `QingYing-v1.17.0.apk`
   （**附件名必须纯 ASCII**：GitHub 会删掉 Release 资源名里的非 ASCII 字符）
 - **Artifact**（tag 与手动触发都有）：名为 `qingying-release-apk`，保留 90 天
 
@@ -374,7 +376,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.16.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.17.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -594,6 +596,12 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
+- **v1.17.0（修复设置密码闪退 + 锁定列表 / 菜单文案优化）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
+  编译通过。闪退根因：`DeviceKeyStore.wrap` 用 AndroidKeyStore 密钥加密时由调用方传入了
+  `GCMParameterSpec`，而 AndroidKeyStore 默认要求随机 IV，会抛 `InvalidAlgorithmParameterException`；
+  已改为让 Cipher 自行生成 IV 并保存 `cipher.iv`，`wrap` 失败返回 null 不崩溃，弹窗提交也统一
+  try/catch 兜底。菜单「设置列表密码…」简化为「设置密码」；新增「锁定列表」：设过密码后即可用，
+  不管文件是否已加密（未加密先加密、已加密重新锁定）。真机上需复核设置密码不闪退、锁定列表生效。
 - **v1.16.0（修复重扫误删加密条目 + sidecar 防丢恢复）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
   编译通过。重扫不再依赖 `exists()` 删除加密条目（全部保留）；隐藏 `.venc.meta` sidecar 在
   加密时写入、解除加密 / 删除时清理、扫描时用于恢复丢失条目并给老条目补写；

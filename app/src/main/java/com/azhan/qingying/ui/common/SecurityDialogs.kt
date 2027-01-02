@@ -136,11 +136,13 @@ fun CryptoCoordinator(
                 ui.busy = true
                 ui.error = null
                 scope.launch {
-                    val message: String? = when (current) {
+                    // 任何底层异常（密钥库 / 文件读写等）都转成弹窗错误，避免协程异常把 App 带崩
+                    val message: String? = try {
+                        when (current) {
                         is CryptoRequest.SetPassword -> when (val result = container.library.setFolderPassword(current.folder.id, password)) {
                             is CryptoResult.PasswordSet -> {
                                 ui.request = null
-                                "已设置「${current.folder.name}」的锁定密码，现在可以直接加密文件了"
+                                "已设置「${current.folder.name}」的密码，现在可以直接锁定列表了"
                             }
                             is CryptoResult.Failed -> {
                                 ui.error = result.message
@@ -208,6 +210,10 @@ fun CryptoCoordinator(
                             }
                             else -> null
                         }
+                        }
+                    } catch (t: Throwable) {
+                        ui.error = "操作失败：${t.message ?: "未知错误"}"
+                        null
                     }
                     ui.busy = false
                     if (message != null) toast(message)

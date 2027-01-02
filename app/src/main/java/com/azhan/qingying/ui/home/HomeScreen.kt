@@ -170,22 +170,26 @@ fun HomeScreen(
         }
     }
 
-    /** 加密整个列表：直接用列表密码加密所有未加密文件、不再弹窗。 */
-    fun encryptAll(folder: VideoFolder) {
+    /** 一键锁定列表：未加密的先加密、已加密的清掉会话密钥，统一变回锁定态（免密）。 */
+    fun lockList(folder: VideoFolder) {
         if (folder.folderLock == null) {
             cryptoUi.open(CryptoRequest.SetPassword(folder))
             return
         }
         scope.launch {
-            when (val result = container.library.encryptFolder(folder.id)) {
-                is CryptoResult.Encrypted -> {
+            when (val result = container.library.lockList(folder.id)) {
+                is CryptoResult.Locked -> {
                     val ids = folder.videos.map { it.id }.toSet()
-                    container.player.removeVideosFromQueue(ids, notice = "列表已加密，播放已停止")
+                    container.player.removeVideosFromQueue(ids, notice = "列表已锁定，播放已停止")
                     container.thumbnails.clear()
-                    val message = if (result.failed.isEmpty()) {
-                        "已加密「${folder.name}」，共 ${result.count} 个视频（原文件已替换为密文）"
-                    } else {
-                        "已加密 ${result.count} 个视频，${result.failed.size} 个失败：${result.failed.first()}"
+                    expanded[folder.id] = false
+                    val message = when {
+                        result.failed.isNotEmpty() ->
+                            "已锁定「${folder.name}」：加密了 ${result.newlyEncrypted} 个，${result.failed.size} 个失败（${result.failed.first()}）"
+                        result.newlyEncrypted > 0 ->
+                            "已锁定「${folder.name}」，加密了 ${result.newlyEncrypted} 个文件"
+                        else ->
+                            "已锁定「${folder.name}」，共 ${result.totalEncrypted} 个加密文件"
                     }
                     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                 }
@@ -367,17 +371,8 @@ fun HomeScreen(
                                 }
                             },
                             onSetPassword = { cryptoUi.open(CryptoRequest.SetPassword(folder)) },
-                            onEncryptAll = { encryptAll(folder) },
+                            onLockList = { lockList(folder) },
                             onUnlockLegacy = { cryptoUi.open(CryptoRequest.UnlockLegacy(folder)) },
-                            onLockAll = {
-                                scope.launch {
-                                    val ids = folder.videos.filter { it.encrypted }.map { it.id }.toSet()
-                                    container.player.removeVideosFromQueue(ids)
-                                    container.library.lockFolder(folder.id)
-                                    expanded[folder.id] = false
-                                    Toast.makeText(context, "已锁定「${folder.name}」的全部加密文件", Toast.LENGTH_SHORT).show()
-                                }
-                            },
                             onDecryptAll = { cryptoUi.open(CryptoRequest.DecryptFolder(folder)) },
                             onRemove = { pendingRemoval = folder },
                         )
@@ -882,9 +877,8 @@ private fun FolderHeader(
     onToggle: () -> Unit,
     onRescan: () -> Unit,
     onSetPassword: () -> Unit,
-    onEncryptAll: () -> Unit,
+    onLockList: () -> Unit,
     onUnlockLegacy: () -> Unit,
-    onLockAll: () -> Unit,
     onDecryptAll: () -> Unit,
     onRemove: () -> Unit,
 ) {
@@ -893,8 +887,6 @@ private fun FolderHeader(
     val legacyLocked = folder.isLegacyLocked
     val encryptedCount = folder.encryptedVideoCount
     val hasPassword = folder.folderLock != null
-    // 有已解锁的加密文件时才提供「锁定全部」
-    val hasUnlockedEncrypted = folder.videos.any { it.encrypted }
 
     NeuSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -962,37 +954,28 @@ private fun FolderHeader(
                             },
                         )
                     } else {
-                        // 还没设列表密码：先设置它；设过之后加密就不需要再输密码
                         if (!hasPassword) {
                             DropdownMenuItem(
-                                text = { Text("设置列表密码…") },
+                                text = { Text("设置密码") },
                                 leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
                                 onClick = {
                                     menuOpen = false
                                     onSetPassword()
                                 },
                             )
-                        } else if (folder.videos.any { !it.encrypted }) {
+                        }
+                        if (hasPassword) {
+                            // 设过密码后随时可以锁定整个列表：未加密的先加密，已加密的重新锁定
                             DropdownMenuItem(
-                                text = { Text("加密整个列表") },
+                                text = { Text("锁定列表") },
                                 leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
                                 onClick = {
                                     menuOpen = false
-                                    onEncryptAll()
+                                    onLockList()
                                 },
                             )
                         }
                         if (encryptedCount > 0) {
-                            if (hasUnlockedEncrypted) {
-                                DropdownMenuItem(
-                                    text = { Text("锁定全部") },
-                                    leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
-                                    onClick = {
-                                        menuOpen = false
-                                        onLockAll()
-                                    },
-                                )
-                            }
                             DropdownMenuItem(
                                 text = { Text("解除加密整个列表…") },
                                 leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
