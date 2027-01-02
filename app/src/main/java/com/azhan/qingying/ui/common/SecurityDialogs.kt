@@ -44,8 +44,11 @@ import kotlinx.coroutines.launch
  * - 只有 [UnlockVideo] / [UnlockLegacy] / [DecryptVideo] / [DecryptFolder] 需要输入密码。
  */
 sealed interface CryptoRequest {
-    /** 首次给列表设置锁定密码（双栏确认）。 */
+    /** 首次给列表设置密码（双栏确认）。 */
     data class SetPassword(val folder: VideoFolder) : CryptoRequest
+
+    /** 解锁被锁定的列表（列表级锁定，与文件加密无关）。 */
+    data class UnlockList(val folder: VideoFolder) : CryptoRequest
 
     /**
      * 解锁单个加密文件。[playAfter] 为 true 时，解锁成功后立即用它所在的列表
@@ -120,6 +123,7 @@ fun CryptoCoordinator(
     ui.request?.let { request ->
         val requestFolder = when (request) {
             is CryptoRequest.SetPassword -> request.folder
+            is CryptoRequest.UnlockList -> request.folder
             is CryptoRequest.UnlockLegacy -> request.folder
             is CryptoRequest.DecryptFolder -> request.folder
             is CryptoRequest.UnlockVideo -> folders.firstOrNull { it.id == request.video.folderId }
@@ -142,7 +146,24 @@ fun CryptoCoordinator(
                         is CryptoRequest.SetPassword -> when (val result = container.library.setFolderPassword(current.folder.id, password)) {
                             is CryptoResult.PasswordSet -> {
                                 ui.request = null
-                                "已设置「${current.folder.name}」的密码，现在可以直接锁定列表了"
+                                "已设置「${current.folder.name}」的密码，现在可以加密文件或锁定列表了"
+                            }
+                            is CryptoResult.Failed -> {
+                                ui.error = result.message
+                                null
+                            }
+                            else -> null
+                        }
+
+                        is CryptoRequest.UnlockList -> when (val result = container.library.unlockList(current.folder.id, password)) {
+                            is CryptoResult.ListUnlocked -> {
+                                ui.request = null
+                                onOpenFolder(current.folder.id)
+                                if (result.unlockedFiles > 0) {
+                                    "已解锁列表「${current.folder.name}」，并解锁了 ${result.unlockedFiles} 个加密文件"
+                                } else {
+                                    "已解锁列表「${current.folder.name}」"
+                                }
                             }
                             is CryptoResult.Failed -> {
                                 ui.error = result.message
@@ -242,7 +263,8 @@ private fun PasswordDialog(
     val isSetup = request is CryptoRequest.SetPassword
     val listLabel = folderName ?: "所属列表"
     val title = when (request) {
-        is CryptoRequest.SetPassword -> "设置「${request.folder.name}」的锁定密码"
+        is CryptoRequest.SetPassword -> "设置「${request.folder.name}」的密码"
+        is CryptoRequest.UnlockList -> "解锁列表「${request.folder.name}」"
         is CryptoRequest.UnlockVideo -> "解锁「${request.video.title}」"
         is CryptoRequest.UnlockLegacy -> "解锁「${request.folder.name}」"
         is CryptoRequest.DecryptVideo -> "解除加密「${request.video.title}」"
@@ -250,11 +272,14 @@ private fun PasswordDialog(
     }
     val desc = when (request) {
         is CryptoRequest.SetPassword ->
-            "设置后，列表里所有加密文件都使用这一个锁定密码：之后加密任意文件都不再需要输入密码，" +
-                "只有解锁播放 / 解除加密时才需要输入它。\n\n" +
+            "设置后，这个密码既用于锁定/解锁列表，也用于加密/解锁列表里的文件：\n" +
+                "• 加密文件（单个或整个列表）时免密直接使用它；\n" +
+                "• 锁定列表、解锁列表、解锁文件、解除加密时都要输入它。\n\n" +
                 "密码不会保存、也无法找回，忘记密码将无法恢复加密的文件。"
+        is CryptoRequest.UnlockList ->
+            "输入这个列表的密码，解锁列表并查看其中的文件；列表里已加密的文件也会一并用这个密码解锁。"
         is CryptoRequest.UnlockVideo ->
-            "输入「$listLabel」的锁定密码解锁这个文件；列表里的其他文件不受影响。"
+            "输入「$listLabel」的密码解锁这个文件；列表里的其他文件不受影响。"
         is CryptoRequest.UnlockLegacy ->
             "这是旧版（整列表加密）的锁定状态。输入密码解锁后会把列表迁移为按文件加密，" +
                 "旧密码会沿用为列表锁定密码，迁移不改动磁盘上的密文文件。"
@@ -283,7 +308,7 @@ private fun PasswordDialog(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy,
                     singleLine = true,
-                    label = { Text(if (isSetup) "设置列表锁定密码（至少 4 位）" else "列表锁定密码") },
+                    label = { Text(if (isSetup) "设置密码（至少 4 位）" else "列表密码") },
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 )
@@ -328,7 +353,9 @@ private fun PasswordDialog(
                     text = when {
                         busy -> "处理中…"
                         isSetup -> "设置密码"
-                        request is CryptoRequest.UnlockVideo || request is CryptoRequest.UnlockLegacy -> "解锁"
+                        request is CryptoRequest.UnlockVideo ||
+                            request is CryptoRequest.UnlockLegacy ||
+                            request is CryptoRequest.UnlockList -> "解锁"
                         else -> "解除加密"
                     },
                     color = if (busy) palette.textSecondary else palette.accent,

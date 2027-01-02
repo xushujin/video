@@ -109,6 +109,14 @@ data class VideoFolder(
     val videos: List<VideoItem> = emptyList(),
     /** 这个列表的锁定密码元数据；null 表示还没设置过密码。 */
     val folderLock: FileLock? = null,
+    /**
+     * 列表本身是否处于锁定状态。
+     *
+     * 「锁定」是**列表级**开关：「锁定列表」只把列表锁起来（内容隐藏、需密码解锁），
+     * 不会去加密文件；「加密」是**文件级**操作（单个文件 / 列表下全部未加密文件）。
+     * 两者相互独立：列表没锁也可以有加密文件，列表锁着也可能全是明文文件。
+     */
+    val locked: Boolean = false,
     /** 旧版遗留：整个分组曾以列表级方式加密（清单还在 encryptedVideos 密文里）。 */
     val encrypted: Boolean = false,
     val lock: FileLock? = null,
@@ -126,14 +134,33 @@ data class VideoFolder(
 }
 
 /**
- * 加密随附元数据（sidecar）：与 `.venc` 密文放在同一目录的隐藏文件 `<密文名>.meta`。
+ * 自描述密文（QYENC002）里用 fileKey 再做一层 AES-GCM 包裹的明文元数据。
  *
- * 用途是**防丢恢复**：清单（DataStore）是唯一的元数据来源，一旦条目丢失
- * （重扫误删、应用数据被清、崩溃时序等），用户即使记得密码也拿不到被密码包裹的
- * 文件密钥（wrappedKey 在条目里），密文就永远解不开了。把同样的信息在密文旁边
- * 留一份隐藏备份后，重新扫描目录可以自动把条目接回来；密码本身仍然不在文件里。
+ * 密文头部只放公开的安全参数（salt + iterations + wrappedKey），原文件名、
+ * 相对路径、时长分辨率等原始信息都放进这里，所以每个密文文件都能独立恢复，
+ * 不依赖应用数据库，也不依赖设备密钥库（重装后 keystore 失效也不影响）。
+ */
+@Serializable
+data class CipherMeta(
+    val version: Int = 1,
+    /** 原明文条目的稳定 id（原文件 uri）；用于恢复后延续播放进度。 */
+    val id: String = "",
+    val fileName: String = "",
+    val relPath: String = "",
+    val size: Long = 0L,
+    val modified: Long = 0L,
+    val durationMs: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    /** AES-CTR 初始计数器（Base64 编码的 16 字节）。 */
+    val ctrIv: String = "",
+)
+
+/**
+ * 加密随附元数据（sidecar）：旧格式（QYVENC01）时期放在密文旁的隐藏文件 `<密文名>.meta`。
  *
- * 该文件不含明文内容，`lock` 里的 fileKey 仍是被列表密码派生出的 KEK 包裹的。
+ * 仅用于兼容读取旧格式密文的防丢恢复；新版 QYENC002 密文已自描述（元数据在密文内部），
+ * 不再写 sidecar。`lock` 里的 fileKey 仍是被列表密码派生出的 KEK 包裹的。
  */
 @Serializable
 data class EncryptedSidecar(

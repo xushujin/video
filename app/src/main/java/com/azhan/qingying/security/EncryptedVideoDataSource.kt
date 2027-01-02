@@ -10,6 +10,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import java.io.IOException
 import java.io.InputStream
+import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 
@@ -43,6 +44,8 @@ object EncryptedMedia {
 
 /**
  * 加密视频的流式解密数据源：边读边解，不把明文落盘。
+ * 同时支持自描述新格式 `QYENC002`（头部含 salt/iterations/wrappedKey 与 GCM 元数据）
+ * 和旧格式 `QYVENC01`（头部只含 IV）。
  *
  * AES-CTR 的密钥流按 16 字节块递增，支持随机定位：ExoPlayer 要读明文偏移
  * `position` 时，把初始计数器往后推 `position / 16` 块，先解开第一个块并丢掉块内
@@ -166,12 +169,22 @@ class EncryptedVideoDataSource(private val context: Context) : BaseDataSource(/*
             ?: throw IOException("无法读取加密文件")
         input = stream
 
-        val header = ByteArray(PlaylistCrypto.FILE_HEADER_SIZE)
-        if (!readFully(stream, header)) throw IOException("加密文件头不完整")
-        val iv = PlaylistCrypto.parseFileHeader(header)
+        // 新旧两种密文格式都支持：头部读完流正好停在正文起点。
+        val header = PlaylistCrypto.readHeader(stream)
             ?: throw IOException("不是轻影加密视频文件")
+        val headerSize = header.headerSize
+        val iv = when (header) {
+            is PlaylistCrypto.Header.Legacy -> header.iv
+            is PlaylistCrypto.Header.V2 -> {
+                // 自描述格式：CTR 初始计数器在被 fileKey 包裹的元数据里
+                val meta = PlaylistCrypto.decodeMeta(header.metaBlob, key)
+                    ?: throw IOException("加密文件元数据损坏")
+                runCatching { Base64.getDecoder().decode(meta.ctrIv) }.getOrNull()
+                    ?: throw IOException("加密文件元数据损坏")
+            }
+        }
 
-        val plainLength = rawFileSize(source) - PlaylistCrypto.FILE_HEADER_SIZE
+        val plainLength = rawFileSize(source) - headerSize
         if (plainLength < 0L) throw IOException("加密文件长度异常")
         if (position >= plainLength) {
             bytesRemaining = 0L
