@@ -3,7 +3,7 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.19.0**（`versionCode = 26`，`versionName = "1.19.0"`，tag `v1.19.0`）
+- 版本 **v1.20.0**（`versionCode = 27`，`versionName = "1.20.0"`，tag `v1.20.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
 - 31 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
@@ -180,17 +180,21 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 > 需要重新设置列表密码再加密。
 
 - **三个概念严格区分**：
-  - **设置密码**：给列表设一个密码（至少 4 位，双栏确认，设一次后不可更改）；密码本身不保存、无法找回
-  - **锁定列表**：锁定的是**列表**本身（内容隐藏，需输入列表密码解锁），不会去加密文件
+  - **设置密码**：给列表设一个密码（至少 4 位，双栏确认，设一次后不可更改）；密码本身不保存、无法找回；
+    **设置完成后列表立即锁定**，之后每次启动应用都默认处于锁定态，进入列表需要输入密码
+  - **锁定列表**：锁定的是**列表**本身（内容隐藏，需输入列表密码解锁），不会去加密文件；
+    **锁定操作只针对列表**，文件本身没有「锁定」操作
   - **加密文件**：加密的是**文件**本身（「加密此文件」或「加密列表全部文件」），把明文改写成隐藏随机名
     `.venc` 密文并删除原明文；列表设过密码时直接免密执行
-- **加密免密**：列表设过密码后，「加密此文件」「加密列表全部文件」直接执行、不再弹密码框；
+  - **去掉锁定密码**：分组菜单「去掉锁定密码…」可取消列表锁定并删除列表密码信息；
+    已加密文件不受影响（各自头部仍保留原密码参数，解锁/解除加密仍用原密码），想继续免密加密需重新设置密码
+- **加密免密**：列表设过密码并解锁后，「加密此文件」「加密列表全部文件」直接执行、不再弹密码框；
   只有解锁列表 / 解锁播放 / 解除加密时才需要输入列表密码
-- **锁定列表**：菜单「锁定列表」只把列表置为已锁定并清掉本会话所有文件密钥（播放立即失效）；
-  列表头显示「列表已锁定 / 列表未锁定」标签，锁定后内容隐藏、不参与搜索与继续观看；解锁列表时输入一次密码，
+- **锁定列表**：菜单「锁定列表」与列表头锁图标都可一键锁定；只把列表置为已锁定并清掉本会话所有文件密钥
+  （播放立即失效），锁定后内容隐藏、不参与搜索与继续观看；解锁列表时输入一次密码，
   列表及其中的加密文件都会一并用这个密码解锁
 - **加密粒度是单个视频文件**：每个文件有独立随机 fileKey，单文件的加密 / 解锁 / 删除互不影响；
-  删除加密文件不需要解密（直接删密文即可）
+  删除加密文件不需要解密（直接删密文即可）；文件只有加解密两种状态与操作，没有锁定操作
 - **全新自描述容器 `QYENC003`**（`security/PlaylistCrypto.kt`）：
   ```
   magic "QYENC003"(8B) + version(1B) + kdf(1B) + iterations(4B) + salt(16B) + fileId(16B)
@@ -211,8 +215,10 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
   会自动用这次派生的盐与 KEK 重建 `folderLock` / 重新用设备主密钥包裹 `kekEnvelope`，之后免密加密继续可用
 - **解密性能**：AES-CTR 正文 64KB 手动缓冲循环（不用内部缓冲很小的 `CipherInputStream`），
   加 256KB 文件流缓冲；批量解除加密时清单在所有文件完成后只落盘一次、同盐值只跑一次 PBKDF2
-- **状态直观可见**：列表头有「列表已锁定 / 列表未锁定」标签和「N 个文件已加密 / 文件均未加密」统计；
-  每个文件行都有「未加密 / 已加密 / 已锁定」徽标，加密文件缩略图左上角还有锁角标
+- **状态用图标 + 高亮色直观表达，不带文字标签，点图标直接操作**：
+  - 列表头：强调色实心锁 = 列表已锁定（点击解锁）；灰底开锁 = 未锁定（点击锁定，未设密码会先引导设置密码）
+  - 文件行：强调色实心锁 = 已加密（点击解除加密）；灰底开锁 = 未加密（点击加密）
+  - 加密文件缩略图左上角保留锁角标
 - 播放加密视频时通过 `EncryptedVideoDataSource` 边读边解密：AES-CTR 支持按字节随机定位，
   拖动进度不用整部解密、不产生明文缓存
 - **重扫以磁盘为准**：清单里的加密条目只有在对应 `.venc` 仍在（或还能读出合法文件头）时才保留；
@@ -310,13 +316,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.19.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.19.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.20.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.20.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.19.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.20.0-release.apk
 ```
 
 ### 签名
@@ -337,8 +343,8 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.19.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.19.0  # 推上去即触发编译
+git tag v1.20.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.20.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
@@ -380,7 +386,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.19.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.20.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -600,6 +606,11 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
+- **v1.20.0（图标式安全状态直接操作 + 列表默认锁定 + 去掉锁定密码）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
+  编译通过（零警告）。列表 / 文件状态改为无文字图标按钮（图标形状 + 高亮色区分，点击直接锁定/解锁/加解密）；
+  文件移除「锁定」操作，只保留加密/解密，锁定仅针对列表；设置密码后列表立即锁定，且每次启动自动恢复锁定态；
+  分组菜单新增「去掉锁定密码…」（确认后取消锁定并删除列表密码，已加密文件仍可用原密码解开）。
+  真机上需复核：点图标直接操作、设置密码后进列表需输密码、重启后默认锁定、去掉密码流程
 - **v1.19.0（全新加密设计 QYENC003，不再兼容旧密文格式）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
   编译通过（零警告）。移除 `QYVENC01` / `QYENC002` / sidecar / 列表级加密迁移 / 条目内的 lock 字段；
   `PlaylistCrypto` 重写为单一 `QYENC003` 容器：头部 salt / iterations / fileId 作 AAD 认证，

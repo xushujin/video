@@ -124,7 +124,13 @@ class LibraryRepository(
             // 启动即锁定：内存里没有任何文件密钥，加密文件都要重新输密码解锁
             EncryptionSession.clear()
             _unlockedVideoIds.value = emptySet()
-            _folders.value = store.folders.first()
+            // 设过密码的列表默认处于锁定态：每次启动都需要重新输入密码才能进入
+            val loadedFolders = store.folders.first()
+            val relocked = loadedFolders.map { folder ->
+                if (folder.folderLock != null && !folder.locked) folder.copy(locked = true) else folder
+            }
+            _folders.value = relocked
+            if (relocked != loadedFolders) store.saveFolders(relocked)
             _progress.value = store.progress.first()
             val loadedPrefs = store.prefs.first()
             _prefs.value = loadedPrefs
@@ -541,11 +547,34 @@ class LibraryRepository(
                 iterations = LOCK_ITERATIONS,
                 kekEnvelope = envelope,
             )
+            // 设置密码后列表默认进入锁定态：进入列表需要输入这个密码
+            val ids = folder.videos.map { it.id }
+            EncryptionSession.unregisterAll(ids)
+            _unlockedVideoIds.value = _unlockedVideoIds.value - ids.toSet()
             mutate { list ->
-                list.map { if (it.id == folderId) it.copy(folderLock = lock) else it }
+                list.map {
+                    if (it.id == folderId) it.copy(folderLock = lock, locked = true) else it
+                }
             }
             CryptoResult.PasswordSet
         }
+    }
+
+    /**
+     * 去掉列表锁定密码：取消列表锁定并删除列表密码信息。
+     * 已经加密的文件不受影响 —— 每个密文头部仍自带原来的密码参数，之后解锁 / 解除加密
+     * 仍需输入原来的密码；想继续给新文件做免密加密则需要重新设置密码。
+     */
+    suspend fun clearFolderPassword(folderId: String): Boolean {
+        val folder = mutex.withLock { _folders.value.firstOrNull { it.id == folderId } }
+            ?: return false
+        if (folder.folderLock == null) return false
+        mutate { list ->
+            list.map {
+                if (it.id == folderId) it.copy(folderLock = null, locked = false) else it
+            }
+        }
+        return true
     }
 
     /**
@@ -740,12 +769,6 @@ class LibraryRepository(
             }
             CryptoResult.Unlocked(1)
         }
-    }
-
-    /** 锁定单个文件：清掉内存里这把密钥，播放立即失效（密文文件不动）。 */
-    suspend fun lockVideo(videoId: String) {
-        EncryptionSession.unregister(videoId)
-        _unlockedVideoIds.value = _unlockedVideoIds.value - videoId
     }
 
     /**

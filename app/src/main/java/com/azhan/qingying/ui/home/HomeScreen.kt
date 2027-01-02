@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.LockReset
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -66,7 +67,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -75,6 +78,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.azhan.qingying.AppContainer
@@ -124,6 +128,7 @@ fun HomeScreen(
     // 展开状态：默认折叠，点分组头展开
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var pendingRemoval by remember { mutableStateOf<VideoFolder?>(null) }
+    var pendingClearPassword by remember { mutableStateOf<VideoFolder?>(null) }
     var pendingDelete by remember { mutableStateOf<VideoItem?>(null) }
     var scanning by remember { mutableStateOf(false) }
     val cryptoUi = rememberCryptoUiState()
@@ -333,6 +338,8 @@ fun HomeScreen(
                                 locked = isVideoLocked(hit.video),
                                 playing = container.player.currentVideoId == hit.video.id,
                                 onClick = { playOrUnlock(hit.video, hit.folder, onOpenPlayer) },
+                                onEncrypt = { encryptOne(hit.video) },
+                                onDecrypt = { cryptoUi.open(CryptoRequest.DecryptVideo(hit.video)) },
                             )
                         }
                     }
@@ -396,6 +403,7 @@ fun HomeScreen(
                             onLockList = { lockList(folder) },
                             onUnlockList = { cryptoUi.open(CryptoRequest.UnlockList(folder)) },
                             onDecryptAll = { cryptoUi.open(CryptoRequest.DecryptFolder(folder)) },
+                            onClearPassword = { pendingClearPassword = folder },
                             onRemove = { pendingRemoval = folder },
                         )
                     }
@@ -424,13 +432,6 @@ fun HomeScreen(
                                 onClick = { playOrUnlock(video, folder, onOpenPlayer) },
                                 onEncrypt = { encryptOne(video) },
                                 onUnlock = { cryptoUi.open(CryptoRequest.UnlockVideo(video, playAfter = true)) },
-                                onLock = {
-                                    scope.launch {
-                                        container.player.forgetVideo(video.id)
-                                        container.library.lockVideo(video.id)
-                                        Toast.makeText(context, "已锁定「${video.title}」", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
                                 onDecrypt = { cryptoUi.open(CryptoRequest.DecryptVideo(video)) },
                                 onDelete = { pendingDelete = video },
                             )
@@ -486,6 +487,48 @@ fun HomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingRemoval = null }) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            },
+        )
+    }
+
+    pendingClearPassword?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { pendingClearPassword = null },
+            containerColor = palette.surface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("去掉「${folder.name}」的锁定密码？") },
+            text = {
+                Text(
+                    if (folder.encryptedVideoCount > 0) {
+                        "将取消列表锁定并删除列表密码。列表里还有 ${folder.encryptedVideoCount} 个加密文件，" +
+                            "它们各自保留原有的加密信息，解锁或解除加密时仍需输入原来的密码。"
+                    } else {
+                        "将取消列表锁定并删除列表密码。之后需要重新设置密码，才能给文件做免密加密。"
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = folder
+                    pendingClearPassword = null
+                    scope.launch {
+                        val cleared = container.library.clearFolderPassword(target.id)
+                        val message = if (cleared) {
+                            "已去掉「${target.name}」的锁定密码"
+                        } else {
+                            "这个列表没有设置密码"
+                        }
+                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    }
+                }) {
+                    Text("去掉密码", color = palette.accent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingClearPassword = null }) {
                     Text("取消", color = palette.textSecondary)
                 }
             },
@@ -758,6 +801,8 @@ private fun SearchResultRow(
     locked: Boolean,
     playing: Boolean,
     onClick: () -> Unit,
+    onEncrypt: () -> Unit,
+    onDecrypt: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
     val fraction = if (autoResume) progress?.fraction ?: 0f else 0f
@@ -793,7 +838,12 @@ private fun SearchResultRow(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(6.dp))
-                EncryptionBadge(encrypted = video.encrypted, locked = locked, palette = palette)
+                FileSecurityButton(
+                    encrypted = video.encrypted,
+                    palette = palette,
+                    onEncrypt = onEncrypt,
+                    onDecrypt = onDecrypt,
+                )
             }
             Spacer(Modifier.height(3.dp))
             Text(
@@ -901,6 +951,7 @@ private fun FolderHeader(
     onLockList: () -> Unit,
     onUnlockList: () -> Unit,
     onDecryptAll: () -> Unit,
+    onClearPassword: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
@@ -922,8 +973,8 @@ private fun FolderHeader(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = if (listLocked) Icons.Rounded.Lock else Icons.Rounded.FolderOpen,
-                contentDescription = if (listLocked) "列表已锁定" else "列表未锁定",
+                imageVector = Icons.Rounded.FolderOpen,
+                contentDescription = null,
                 tint = if (listLocked) palette.accent else palette.textSecondary,
                 modifier = Modifier.size(20.dp),
             )
@@ -940,19 +991,20 @@ private fun FolderHeader(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     Spacer(Modifier.width(6.dp))
-                    ListLockBadge(locked = listLocked, palette = palette)
+                    ListLockButton(
+                        locked = listLocked,
+                        palette = palette,
+                        onLock = onLockList,
+                        onUnlock = onUnlockList,
+                    )
                 }
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = when {
-                        listLocked -> buildString {
-                            append("内容已隐藏 · 点击输入密码解锁")
-                            if (encryptedCount > 0) append(" · $encryptedCount 个文件已加密")
-                        }
+                        listLocked -> "点击解锁"
                         else -> buildString {
                             append("${folder.count} 个视频")
                             if (folder.totalSize > 0) append(" · ${formatSize(folder.totalSize)}")
-                            if (encryptedCount > 0) append(" · $encryptedCount 个文件已加密") else append(" · 文件均未加密")
                             if (probing) append(" · 正在读取时长…")
                         }
                     },
@@ -1012,6 +1064,15 @@ private fun FolderHeader(
                                     },
                                 )
                             }
+                            // 去掉列表锁定密码（已加密文件仍保留各自的密码参数，可继续用原密码解开）
+                            DropdownMenuItem(
+                                text = { Text("去掉锁定密码…") },
+                                leadingIcon = { Icon(Icons.Rounded.LockReset, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onClearPassword()
+                                },
+                            )
                         }
                         if (encryptedCount > 0) {
                             DropdownMenuItem(
@@ -1055,78 +1116,103 @@ private fun FolderHeader(
     }
 }
 
-/** 列表头部的锁定状态标签：明确区分「已锁定 / 未锁定」，与文件加密状态分开显示。 */
+/** 强调色实心底上的前景色。 */
+private fun onAccentInk(palette: NeuPalette): Color =
+    if (palette.isDark) Color(0xFF16181D) else Color.White
+
+/**
+ * 图标式安全状态按钮：不带任何文字，靠图标形状 + 高亮色区分状态，点击直接执行对应操作。
+ */
 @Composable
-private fun ListLockBadge(locked: Boolean, palette: NeuPalette) {
-    val onAccent = if (palette.isDark) {
-        androidx.compose.ui.graphics.Color(0xFF16181D)
-    } else {
-        androidx.compose.ui.graphics.Color.White
-    }
-    Row(
+private fun SecurityIconButton(
+    icon: ImageVector,
+    tint: Color,
+    fill: Color,
+    contentDescription: String,
+    onClick: () -> Unit,
+    size: Dp = 30.dp,
+) {
+    Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (locked) palette.accent else palette.divider)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .size(size)
+            .clip(RoundedCornerShape(9.dp))
+            .background(fill)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         Icon(
-            imageVector = if (locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-            contentDescription = null,
-            tint = if (locked) onAccent else palette.textSecondary,
-            modifier = Modifier.size(10.dp),
-        )
-        Spacer(Modifier.width(3.dp))
-        Text(
-            text = if (locked) "列表已锁定" else "列表未锁定",
-            color = if (locked) onAccent else palette.textSecondary,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.SemiBold,
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(17.dp),
         )
     }
 }
 
-/** 文件行内的状态徽标：未加密（灰）/ 已加密·已解锁（灰）/ 已锁定（强调色实心）。 */
+/**
+ * 列表锁定按钮（图标 + 高亮色，无文字）：
+ * - 已锁定：强调色实心锁 → 点击解锁列表
+ * - 未锁定：灰底开锁 → 点击锁定列表（未设密码则先引导设置密码）
+ */
 @Composable
-private fun EncryptionBadge(encrypted: Boolean, locked: Boolean, palette: NeuPalette) {
-    val solid = encrypted && locked
-    val onAccent = if (palette.isDark) {
-        androidx.compose.ui.graphics.Color(0xFF16181D)
-    } else {
-        androidx.compose.ui.graphics.Color.White
-    }
-    val label = when {
-        !encrypted -> "未加密"
-        locked -> "已锁定"
-        else -> "已加密"
-    }
-    val tint = if (solid) onAccent else palette.textSecondary
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (solid) palette.accent else palette.divider)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = if (solid) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(11.dp),
+private fun ListLockButton(
+    locked: Boolean,
+    palette: NeuPalette,
+    onLock: () -> Unit,
+    onUnlock: () -> Unit,
+) {
+    if (locked) {
+        SecurityIconButton(
+            icon = Icons.Rounded.Lock,
+            tint = onAccentInk(palette),
+            fill = palette.accent,
+            contentDescription = "列表已锁定，点击解锁",
+            onClick = onUnlock,
         )
-        Spacer(Modifier.width(3.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 9.sp,
-            fontWeight = FontWeight.SemiBold,
+    } else {
+        SecurityIconButton(
+            icon = Icons.Rounded.LockOpen,
+            tint = palette.textSecondary,
+            fill = palette.divider,
+            contentDescription = "列表未锁定，点击锁定",
+            onClick = onLock,
+        )
+    }
+}
+
+/**
+ * 文件加密状态按钮（图标 + 高亮色，无文字）：文件只有「未加密 / 已加密」两态，
+ * 点击直接操作 —— 未加密点击加密，已加密点击解除加密（需输入密码）。
+ */
+@Composable
+private fun FileSecurityButton(
+    encrypted: Boolean,
+    palette: NeuPalette,
+    onEncrypt: () -> Unit,
+    onDecrypt: () -> Unit,
+) {
+    if (encrypted) {
+        SecurityIconButton(
+            icon = Icons.Rounded.Lock,
+            tint = onAccentInk(palette),
+            fill = palette.accent,
+            contentDescription = "已加密，点击解除加密",
+            onClick = onDecrypt,
+        )
+    } else {
+        SecurityIconButton(
+            icon = Icons.Rounded.LockOpen,
+            tint = palette.textSecondary,
+            fill = palette.divider,
+            contentDescription = "未加密，点击加密",
+            onClick = onEncrypt,
         )
     }
 }
 
 /**
  * 列表里的一行视频。行尾一个「更多」按钮提供文件级操作：
- * 加密 / 解锁 / 锁定 / 解除加密 / 删除 —— 每个文件独立，互不影响其他文件。
+ * 加密 / 解锁查看 / 解除加密 / 删除 —— 每个文件独立，互不影响其他文件。
  */
 @Composable
 private fun VideoRow(
@@ -1139,7 +1225,6 @@ private fun VideoRow(
     onClick: () -> Unit,
     onEncrypt: () -> Unit,
     onUnlock: () -> Unit,
-    onLock: () -> Unit,
     onDecrypt: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -1179,7 +1264,12 @@ private fun VideoRow(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(6.dp))
-                EncryptionBadge(encrypted = video.encrypted, locked = locked, palette = palette)
+                FileSecurityButton(
+                    encrypted = video.encrypted,
+                    palette = palette,
+                    onEncrypt = onEncrypt,
+                    onDecrypt = onDecrypt,
+                )
             }
             Spacer(Modifier.height(3.dp))
             Text(
@@ -1219,32 +1309,17 @@ private fun VideoRow(
                             onEncrypt()
                         },
                     )
-                } else if (locked) {
-                    DropdownMenuItem(
-                        text = { Text("解锁…") },
-                        leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onUnlock()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("解除加密…") },
-                        leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
-                        onClick = {
-                            menuOpen = false
-                            onDecrypt()
-                        },
-                    )
                 } else {
-                    DropdownMenuItem(
-                        text = { Text("锁定") },
-                        leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onLock()
-                        },
-                    )
+                    if (locked) {
+                        DropdownMenuItem(
+                            text = { Text("解锁…") },
+                            leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onUnlock()
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("解除加密…") },
                         leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = palette.textSecondary) },
@@ -1305,11 +1380,21 @@ private fun ResumeCard(
             Spacer(Modifier.height(4.dp))
             NeuProgress(progress = progress.fraction, height = 3.dp)
             Spacer(Modifier.height(3.dp))
-            Text(
-                text = if (locked) "已锁定 · 点击解锁" else "看到 ${formatDuration(progress.positionMs)}",
-                color = palette.textSecondary,
-                fontSize = 10.sp,
-            )
+            if (locked) {
+                // 锁定态只用高亮锁图标表示，不写状态文字
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = "已锁定",
+                    tint = palette.accent,
+                    modifier = Modifier.size(13.dp),
+                )
+            } else {
+                Text(
+                    text = "看到 ${formatDuration(progress.positionMs)}",
+                    color = palette.textSecondary,
+                    fontSize = 10.sp,
+                )
+            }
         }
     }
 }

@@ -142,7 +142,7 @@ fun CryptoCoordinator(
                         is CryptoRequest.SetPassword -> when (val result = container.library.setFolderPassword(current.folder.id, password)) {
                             is CryptoResult.PasswordSet -> {
                                 ui.request = null
-                                "已设置「${current.folder.name}」的密码，现在可以加密文件或锁定列表了"
+                                "已设置「${current.folder.name}」的密码并锁定列表，进入列表需输入密码"
                             }
                             is CryptoResult.Failed -> {
                                 ui.error = result.message
@@ -255,8 +255,9 @@ private fun PasswordDialog(
     val desc = when (request) {
         is CryptoRequest.SetPassword ->
             "设置后，这个密码既用于锁定/解锁列表，也用于加密/解锁列表里的文件：\n" +
-                "• 加密文件（单个或整个列表）时免密直接使用它；\n" +
-                "• 锁定列表、解锁列表、解锁文件、解除加密时都要输入它。\n\n" +
+                "• 设置完成后列表立即锁定，进入列表需要输入这个密码；\n" +
+                "• 解锁列表后，加密文件（单个或整个列表）免密直接使用它；\n" +
+                "• 解锁文件、解除加密时也要输入它。\n\n" +
                 "密码不会保存、也无法找回，忘记密码将无法恢复加密的文件。"
         is CryptoRequest.UnlockList ->
             "输入这个列表的密码，解锁列表并查看其中的文件；列表里已加密的文件也会一并用这个密码解锁。"
