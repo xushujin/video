@@ -22,7 +22,7 @@ class VideoScanner(private val context: Context) {
         val modified: Long,
     )
 
-    /** 隐藏文件：`.venc` 密文与它的 `.venc.meta` 恢复元数据（都不进入普通视频列表）。 */
+    /** 隐藏的 `.venc` 密文文件（不进入普通视频列表，单独收集用于加密条目同步）。 */
     data class RawHidden(
         val name: String,
         val relPath: String,
@@ -58,9 +58,8 @@ class VideoScanner(private val context: Context) {
         for (child in children) {
             val name = child.name ?: continue
             if (name.startsWith('.')) {
-                // 隐藏文件不进普通视频列表；但 .venc 密文与 .venc.meta 元数据要单独收集，
-                // 供重扫时核对密文 / 从 sidecar 恢复丢失的清单条目。
-                if (!child.isDirectory && (name.endsWith(CIPHER_SUFFIX) || name.endsWith(META_SUFFIX))) {
+                // 隐藏文件不进普通视频列表；`.venc` 密文单独收集，供清单同步 / 重装恢复使用。
+                if (!child.isDirectory && name.endsWith(CIPHER_SUFFIX)) {
                     hidden += RawHidden(
                         name = name,
                         relPath = if (path.isEmpty()) name else "$path/$name",
@@ -128,7 +127,6 @@ class VideoScanner(private val context: Context) {
         private const val MAX_DEPTH = 8
         private const val MAX_FILES = 3000
         private const val CIPHER_SUFFIX = ".venc"
-        private const val META_SUFFIX = ".venc.meta"
 
         /**
          * 支持格式。以 ExoPlayer 内置软/硬解码覆盖为准：

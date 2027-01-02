@@ -11,11 +11,8 @@ import kotlinx.serialization.Serializable
  * @param folderId  所属目录（= 目录树 uri），用于反查分组
  * @param relPath   原文件相对目录树根的路径，形如 "第一季/01.mp4"；加密后也保持不变，
  *                  还原时按它回到原来的子目录与原文件名
- * @param encrypted 视频文件是否已被 AES-256-CTR 加密
- * @param lock      该文件自己的密钥包裹信息：wrappedKey 是用**所属列表的锁定密码**
- *                  包裹的文件 fileKey（salt / iterations 与列表 folderLock 一致）。
- *                  文件间密钥互相独立，所以单文件锁定、删除互不影响；
- *                  但解锁 / 加密 / 解除加密输入的都是列表的锁定密码
+ * @param encrypted 视频文件是否已被加密（原文件已替换为隐藏的 `.venc` 密文；密钥、盐值、
+ *                  迭代次数、原文件元数据都自描述在密文头部，清单里不存任何密钥信息）
  */
 @Serializable
 data class VideoItem(
@@ -31,7 +28,6 @@ data class VideoItem(
     val width: Int = 0,
     val height: Int = 0,
     val encrypted: Boolean = false,
-    val lock: FileLock? = null,
 ) {
     /** 去掉扩展名的显示名。 */
     val title: String get() = fileName.substringBeforeLast('.').trim().ifBlank { fileName }
@@ -68,15 +64,16 @@ data class VideoItem(
 }
 
 /**
- * 加密密码的元数据（列表锁定密码 / 文件密钥包裹共用同一套结构）。
- * 只保存公开的盐值 / 迭代次数与被包裹的密钥，密码本身不落盘，也无法找回。
+ * 列表密码的元数据（[VideoFolder.folderLock]）。
  *
- * 作为列表的 [VideoFolder.folderLock] 时：
- * - wrappedKey 包裹的是一把随机的「验证密钥」，仅用于校验输入的锁定密码是否正确；
- * - kekEnvelope 是用 [com.azhan.qingying.security.DeviceKeyStore] 设备主密钥包裹的 KEK，
- *   让加密文件可以直接取用 KEK、不必再输一次密码；解密 / 解锁仍走密码派生 KEK。
+ * - [salt] / [iterations]：PBKDF2-HMAC-SHA256 派生 KEK 的公开参数；
+ * - [wrappedKey]：被 KEK 加密的固定校验挑战（Base64），只用于确认输入的密码是否正确；
+ * - [kekEnvelope]：被 [com.azhan.qingying.security.DeviceKeyStore] 设备主密钥包裹的 KEK，
+ *   让「加密文件 / 锁定列表」免输密码直接取用 KEK；解锁 / 解除加密仍然需要密码。
+ *   换机或重装后它失效，输入密码解开任意密文时会自动用新设备主密钥重新包裹。
  *
- * 作为单个文件的 [VideoItem.lock] 时，kekEnvelope 为 null，wrappedKey 包裹该文件的 fileKey。
+ * 密码本身不落盘，也无法找回。密文文件不依赖这里的信息：每个密文头部自带
+ * 自己的 salt / iterations / wrappedKey。
  */
 @Serializable
 data class FileLock(
@@ -87,17 +84,12 @@ data class FileLock(
 )
 
 /**
- * 一个分组 = 用户添加的一个本地文件夹。列表名就是文件夹名（需求 1）。
+ * 一个分组 = 用户添加的一个本地文件夹。列表名就是文件夹名。
  *
- * 加密粒度是**文件级**，但密码是**列表级**的：
- * [folderLock] 是这个列表的锁定密码元数据（salt + 被密码包裹的验证密钥），
- * 列表下所有加密文件都使用同一个锁定密码 —— 单文件加密 / 解锁 / 解除加密时
- * 输入的都是它。每个加密文件仍有自己独立的 fileKey（用锁定密码包裹后存在条目上），
- * 所以单文件锁定、删除依然互不影响。
- *
- * [encrypted] / [lock] / [encryptedVideos] / [encryptedCount] 是**旧版列表级加密**
- * （v1.13.0 之前）的遗留字段：仅用于读取并迁移旧数据，新数据不再写入
- * （解锁旧分组时会转换成文件级结构，见 LibraryRepository）。
+ * 安全模型严格区分三层：
+ * - **列表密码**（[folderLock]）：列表级的一个密码元数据，属于整个列表；
+ * - **列表锁定**（[locked]）：只锁定列表本身（内容隐藏、需密码解锁），不加密文件；
+ * - **文件加密**（[VideoItem.encrypted]）：逐个文件加密，密码 / 盐值 / 密钥包裹都在密文头部。
  */
 @Serializable
 data class VideoFolder(
@@ -117,11 +109,6 @@ data class VideoFolder(
      * 两者相互独立：列表没锁也可以有加密文件，列表锁着也可能全是明文文件。
      */
     val locked: Boolean = false,
-    /** 旧版遗留：整个分组曾以列表级方式加密（清单还在 encryptedVideos 密文里）。 */
-    val encrypted: Boolean = false,
-    val lock: FileLock? = null,
-    val encryptedVideos: String? = null,
-    val encryptedCount: Int = 0,
 ) {
     val count: Int get() = videos.size
 
@@ -129,22 +116,20 @@ data class VideoFolder(
 
     val totalDurationMs: Long get() = videos.sumOf { it.durationMs }
 
-    /** 分组里还有多少个加密文件（新旧结构都按条目统计）。 */
+    /** 分组里还有多少个加密文件。 */
     val encryptedVideoCount: Int get() = videos.count { it.encrypted }
 }
 
 /**
- * 自描述密文（QYENC002）里用 fileKey 再做一层 AES-GCM 包裹的明文元数据。
+ * `QYENC003` 密文里用 metaKey（由文件密钥派生）做 AES-GCM 加密的明文元数据。
  *
  * 密文头部只放公开的安全参数（salt + iterations + wrappedKey），原文件名、
- * 相对路径、时长分辨率等原始信息都放进这里，所以每个密文文件都能独立恢复，
- * 不依赖应用数据库，也不依赖设备密钥库（重装后 keystore 失效也不影响）。
+ * 相对路径、时长分辨率、正文 CTR 初始计数器都放在这里，所以每个密文文件都能
+ * 独立恢复，不依赖应用数据库，也不依赖设备密钥库（重装后 keystore 失效也不影响）。
  */
 @Serializable
 data class CipherMeta(
     val version: Int = 1,
-    /** 原明文条目的稳定 id（原文件 uri）；用于恢复后延续播放进度。 */
-    val id: String = "",
     val fileName: String = "",
     val relPath: String = "",
     val size: Long = 0L,
@@ -155,34 +140,6 @@ data class CipherMeta(
     /** AES-CTR 初始计数器（Base64 编码的 16 字节）。 */
     val ctrIv: String = "",
 )
-
-/**
- * 加密随附元数据（sidecar）：旧格式（QYVENC01）时期放在密文旁的隐藏文件 `<密文名>.meta`。
- *
- * 仅用于兼容读取旧格式密文的防丢恢复；新版 QYENC002 密文已自描述（元数据在密文内部），
- * 不再写 sidecar。`lock` 里的 fileKey 仍是被列表密码派生出的 KEK 包裹的。
- */
-@Serializable
-data class EncryptedSidecar(
-    val version: Int = 1,
-    /** 原明文条目的稳定 id（原文件 uri）；恢复后播放进度、清单去重都靠它。 */
-    val id: String,
-    val fileName: String,
-    val relPath: String,
-    val size: Long = 0L,
-    val modified: Long = 0L,
-    val durationMs: Long = 0L,
-    val width: Int = 0,
-    val height: Int = 0,
-    val lock: FileLock,
-    /** 写入时密文的字节数：恢复时只有实际长度一致才认，避免认领写到一半的密文。 */
-    val cipherSize: Long = 0L,
-)
-
-/**
- * 旧版列表级加密的锁定态：清单还在密文里，需要输入密码解锁并迁移成文件级结构。
- */
-val VideoFolder.isLegacyLocked: Boolean get() = encrypted && videos.isEmpty()
 
 /** 单个视频的播放进度，用于「继续观看」。 */
 @Serializable
@@ -224,4 +181,9 @@ data class AppPrefs(
     val seekSensitivityMs: Long = 120_000L,
     /** 倒计时结束后的默认动作。 */
     val sleepAction: SleepAction = SleepAction.EXIT,
+    /**
+     * 加密架构代号。低于当前版本说明是旧密文格式（已不再支持），
+     * 启动时一次性重置旧的列表密码 / 锁定态并移除读不了的旧加密条目。
+     */
+    val cryptoRevision: Int = 0,
 )

@@ -41,7 +41,7 @@ import kotlinx.coroutines.launch
  * 密码流程（与需求一致）：
  * - 首次加密前先 [SetPassword] 设置列表密码；
  * - 之后加密整列表 / 单个文件都**不需要弹窗**，直接用列表密码（见 HomeScreen 的直接调用）；
- * - 只有 [UnlockVideo] / [UnlockLegacy] / [DecryptVideo] / [DecryptFolder] 需要输入密码。
+ * - 只有 [UnlockList] / [UnlockVideo] / [DecryptVideo] / [DecryptFolder] 需要输入密码。
  */
 sealed interface CryptoRequest {
     /** 首次给列表设置密码（双栏确认）。 */
@@ -55,9 +55,6 @@ sealed interface CryptoRequest {
      * 作为播放队列从头（或续播位置）开始播放。
      */
     data class UnlockVideo(val video: VideoItem, val playAfter: Boolean = false) : CryptoRequest
-
-    /** 解锁旧版（列表级）加密分组，并迁移成文件级结构。 */
-    data class UnlockLegacy(val folder: VideoFolder) : CryptoRequest
 
     /** 解除单个文件的加密（还原成明文）。 */
     data class DecryptVideo(val video: VideoItem) : CryptoRequest
@@ -124,7 +121,6 @@ fun CryptoCoordinator(
         val requestFolder = when (request) {
             is CryptoRequest.SetPassword -> request.folder
             is CryptoRequest.UnlockList -> request.folder
-            is CryptoRequest.UnlockLegacy -> request.folder
             is CryptoRequest.DecryptFolder -> request.folder
             is CryptoRequest.UnlockVideo -> folders.firstOrNull { it.id == request.video.folderId }
             is CryptoRequest.DecryptVideo -> folders.firstOrNull { it.id == request.video.folderId }
@@ -181,19 +177,6 @@ fun CryptoCoordinator(
                                 } else {
                                     "已解锁「${current.video.title}」"
                                 }
-                            }
-                            is CryptoResult.Failed -> {
-                                ui.error = result.message
-                                null
-                            }
-                            else -> null
-                        }
-
-                        is CryptoRequest.UnlockLegacy -> when (val result = container.library.unlockFolder(current.folder.id, password)) {
-                            is CryptoResult.Unlocked -> {
-                                ui.request = null
-                                onOpenFolder(current.folder.id)
-                                "已解锁「${current.folder.name}」，${result.count} 个加密视频（已迁移为按文件加密）"
                             }
                             is CryptoResult.Failed -> {
                                 ui.error = result.message
@@ -266,7 +249,6 @@ private fun PasswordDialog(
         is CryptoRequest.SetPassword -> "设置「${request.folder.name}」的密码"
         is CryptoRequest.UnlockList -> "解锁列表「${request.folder.name}」"
         is CryptoRequest.UnlockVideo -> "解锁「${request.video.title}」"
-        is CryptoRequest.UnlockLegacy -> "解锁「${request.folder.name}」"
         is CryptoRequest.DecryptVideo -> "解除加密「${request.video.title}」"
         is CryptoRequest.DecryptFolder -> "解除加密「${request.folder.name}」"
     }
@@ -280,9 +262,6 @@ private fun PasswordDialog(
             "输入这个列表的密码，解锁列表并查看其中的文件；列表里已加密的文件也会一并用这个密码解锁。"
         is CryptoRequest.UnlockVideo ->
             "输入「$listLabel」的密码解锁这个文件；列表里的其他文件不受影响。"
-        is CryptoRequest.UnlockLegacy ->
-            "这是旧版（整列表加密）的锁定状态。输入密码解锁后会把列表迁移为按文件加密，" +
-                "旧密码会沿用为列表锁定密码，迁移不改动磁盘上的密文文件。"
         is CryptoRequest.DecryptVideo ->
             "解除加密会把这个视频还原成原来的文件名和明文，并删除密文文件。\n\n" +
                 "需要输入所属列表的锁定密码确认。"
@@ -354,7 +333,6 @@ private fun PasswordDialog(
                         busy -> "处理中…"
                         isSetup -> "设置密码"
                         request is CryptoRequest.UnlockVideo ||
-                            request is CryptoRequest.UnlockLegacy ||
                             request is CryptoRequest.UnlockList -> "解锁"
                         else -> "解除加密"
                     },

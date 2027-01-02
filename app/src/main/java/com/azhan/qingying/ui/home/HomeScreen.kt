@@ -83,7 +83,6 @@ import com.azhan.qingying.data.DeleteResult
 import com.azhan.qingying.data.PlayProgress
 import com.azhan.qingying.data.VideoFolder
 import com.azhan.qingying.data.VideoItem
-import com.azhan.qingying.data.isLegacyLocked
 import com.azhan.qingying.ui.common.CryptoCoordinator
 import com.azhan.qingying.ui.common.CryptoRequest
 import com.azhan.qingying.ui.common.VideoThumbnail
@@ -374,17 +373,16 @@ fun HomeScreen(
                 }
 
                 folders.forEach { folder ->
-                    val legacyLocked = folder.isLegacyLocked
                     item(key = "folder-${folder.id}") {
                         FolderHeader(
                             folder = folder,
-                            expanded = expanded[folder.id] == true && !legacyLocked && !folder.locked,
+                            expanded = expanded[folder.id] == true && !folder.locked,
                             probing = folder.id in probing,
                             onToggle = {
-                                when {
-                                    legacyLocked -> cryptoUi.open(CryptoRequest.UnlockLegacy(folder))
-                                    folder.locked -> cryptoUi.open(CryptoRequest.UnlockList(folder))
-                                    else -> expanded[folder.id] = expanded[folder.id] != true
+                                if (folder.locked) {
+                                    cryptoUi.open(CryptoRequest.UnlockList(folder))
+                                } else {
+                                    expanded[folder.id] = expanded[folder.id] != true
                                 }
                             },
                             onRescan = {
@@ -397,13 +395,12 @@ fun HomeScreen(
                             onEncryptAll = { encryptAll(folder) },
                             onLockList = { lockList(folder) },
                             onUnlockList = { cryptoUi.open(CryptoRequest.UnlockList(folder)) },
-                            onUnlockLegacy = { cryptoUi.open(CryptoRequest.UnlockLegacy(folder)) },
                             onDecryptAll = { cryptoUi.open(CryptoRequest.DecryptFolder(folder)) },
                             onRemove = { pendingRemoval = folder },
                         )
                     }
 
-                    if (expanded[folder.id] == true && !legacyLocked && !folder.locked) {
+                    if (expanded[folder.id] == true && !folder.locked) {
                         // 展开时才去补时长：上千个视频逐个开 MediaMetadataRetriever 太慢，
                         // 放在扫描阶段会让「添加目录」卡住。
                         // 注意：LaunchedEffect 不能直接写在 LazyListScope 的 builder 里
@@ -903,13 +900,11 @@ private fun FolderHeader(
     onEncryptAll: () -> Unit,
     onLockList: () -> Unit,
     onUnlockList: () -> Unit,
-    onUnlockLegacy: () -> Unit,
     onDecryptAll: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val palette = LocalNeuPalette.current
     var menuOpen by remember { mutableStateOf(false) }
-    val legacyLocked = folder.isLegacyLocked
     val encryptedCount = folder.encryptedVideoCount
     val plainCount = folder.count - encryptedCount
     val hasPassword = folder.folderLock != null
@@ -927,13 +922,9 @@ private fun FolderHeader(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = if (legacyLocked || listLocked) Icons.Rounded.Lock else Icons.Rounded.FolderOpen,
-                contentDescription = when {
-                    legacyLocked -> "旧版加密锁定"
-                    listLocked -> "列表已锁定"
-                    else -> "列表未锁定"
-                },
-                tint = if (legacyLocked || listLocked) palette.accent else palette.textSecondary,
+                imageVector = if (listLocked) Icons.Rounded.Lock else Icons.Rounded.FolderOpen,
+                contentDescription = if (listLocked) "列表已锁定" else "列表未锁定",
+                tint = if (listLocked) palette.accent else palette.textSecondary,
                 modifier = Modifier.size(20.dp),
             )
             Spacer(Modifier.width(10.dp))
@@ -954,7 +945,6 @@ private fun FolderHeader(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = when {
-                        legacyLocked -> "旧版加密 · 点击输入密码解锁迁移"
                         listLocked -> buildString {
                             append("内容已隐藏 · 点击输入密码解锁")
                             if (encryptedCount > 0) append(" · $encryptedCount 个文件已加密")
@@ -981,16 +971,7 @@ private fun FolderHeader(
                     )
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    if (legacyLocked) {
-                        DropdownMenuItem(
-                            text = { Text("解锁（旧版加密）…") },
-                            leadingIcon = { Icon(Icons.Rounded.LockOpen, contentDescription = null) },
-                            onClick = {
-                                menuOpen = false
-                                onUnlockLegacy()
-                            },
-                        )
-                    } else if (listLocked) {
+                    if (listLocked) {
                         // 列表锁定态：只提供解锁列表
                         DropdownMenuItem(
                             text = { Text("解锁列表…") },
@@ -1051,7 +1032,7 @@ private fun FolderHeader(
                             },
                         )
                     }
-                    // 含加密文件的列表不允许移除（密文失去 lock 记录就永远解不开）
+                    // 含加密文件的列表不允许移除（否则密文在列表里失去入口）
                     DropdownMenuItem(
                         text = { Text(if (encryptedCount > 0) "移除分组（含加密文件，不可移除）" else "移除分组") },
                         enabled = encryptedCount == 0,

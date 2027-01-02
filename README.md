@@ -3,7 +3,7 @@
 原生 Android 播放器，Kotlin + Jetpack Compose，**零第三方 UI 库、零 DI 框架**。
 只做一件事：把你手机里本地的视频，按文件夹列出来、舒服地播掉。
 
-- 版本 **v1.18.0**（`versionCode = 25`，`versionName = "1.18.0"`，tag `v1.18.0`）
+- 版本 **v1.19.0**（`versionCode = 26`，`versionName = "1.19.0"`，tag `v1.19.0`）
 - 包名 `com.azhan.qingying` ｜ minSdk 26（Android 8.0）｜ targetSdk 37
 - 31 个 Kotlin 文件 + 一个 Java 的 FFmpeg 扩展模块（约 730 行）
 - release APK 约 **6.9 MB**（其中 FFmpeg 软解库占大头，见「许可证」一节）
@@ -174,34 +174,49 @@ ExoPlayer 只解音频 —— 既省电，也不会出现「Surface 被销毁了
 
 ### 9. 文件加密（列表锁定 + 文件级加密，相互独立）
 
+> **v1.19.0 起启用全新的 `QYENC003` 容器，不再兼容任何旧密文格式**（`QYVENC01` / `QYENC002`、
+> `.venc.meta` sidecar、旧版列表级加密迁移全部移除）。升级后首次启动会一次性重置旧的列表密码 /
+> 锁定态，并把读不了的旧加密条目从列表里移除；旧密文文件不会被删除，仍隐藏在原目录中。
+> 需要重新设置列表密码再加密。
+
 - **三个概念严格区分**：
   - **设置密码**：给列表设一个密码（至少 4 位，双栏确认，设一次后不可更改）；密码本身不保存、无法找回
   - **锁定列表**：锁定的是**列表**本身（内容隐藏，需输入列表密码解锁），不会去加密文件
   - **加密文件**：加密的是**文件**本身（「加密此文件」或「加密列表全部文件」），把明文改写成隐藏随机名
-    `.venc` 密文并删除原明文（AES-256-CTR）；列表设过密码时直接免密执行
+    `.venc` 密文并删除原明文；列表设过密码时直接免密执行
 - **加密免密**：列表设过密码后，「加密此文件」「加密列表全部文件」直接执行、不再弹密码框；
   只有解锁列表 / 解锁播放 / 解除加密时才需要输入列表密码
 - **锁定列表**：菜单「锁定列表」只把列表置为已锁定并清掉本会话所有文件密钥（播放立即失效）；
-  列表头显示「已锁定 / 未锁定」标签，锁定后内容隐藏、不参与搜索与继续观看；解锁列表时输入一次密码，
+  列表头显示「列表已锁定 / 列表未锁定」标签，锁定后内容隐藏、不参与搜索与继续观看；解锁列表时输入一次密码，
   列表及其中的加密文件都会一并用这个密码解锁
-- 加密粒度是**单个视频文件**：每个文件有独立随机 fileKey，单文件的加密 / 解锁 / 删除互不影响；
+- **加密粒度是单个视频文件**：每个文件有独立随机 fileKey，单文件的加密 / 解锁 / 删除互不影响；
   删除加密文件不需要解密（直接删密文即可）
-- **自描述密文格式 `QYENC002`（v1.18.0 起）**：密文文件头携带公开安全参数
-  `salt + iterations + wrappedKey`（wrappedKey 是用密码派生 KEK 包裹的 fileKey，没密码解不开），
-  随后是用 fileKey 做的 AES-GCM 元数据（原文件名、相对路径、时长分辨率等），最后是 AES-CTR 视频密文。
-  因此**每个密文文件都能独立恢复**：不依赖应用数据库、也不依赖 AndroidKeyStore（重装后 keystore 失效也不影响），
-  重新添加目录扫描会自动列出待解锁密文，输入密码即可解锁并还原原名 / 播放；旧格式 `QYVENC01`
-  （magic + IV + 密文，密钥信息在条目 / sidecar 里）仍兼容读取与解密，不再用于新加密
-- **自愈**：输入正确密码解开任意自描述密文时，如果列表密码信息缺失（重装 / 清数据）或设备密钥包裹失效，
-  会自动用这次派生的盐与 KEK 重建 `folderLock` / 重新包裹 `kekEnvelope`，之后免密加密继续可用
-- **解密性能**：文件流式解密改为 64KB 手动缓冲（替换内部缓冲很小的 `CipherInputStream`），
-  批量解除加密时清单在所有文件完成后只落盘一次（不再每文件写整份清单）
-- **状态直观可见**：列表头有「已锁定 / 未锁定」标签和「N 个文件已加密 / 文件均未加密」统计；
+- **全新自描述容器 `QYENC003`**（`security/PlaylistCrypto.kt`）：
+  ```
+  magic "QYENC003"(8B) + version(1B) + kdf(1B) + iterations(4B) + salt(16B) + fileId(16B)
+  + wrappedLen(2B) + wrappedKey = AES-GCM(KEK, fileKey)      AAD = 头部前 46 字节
+  + metaLen(4B) + metaBlob = AES-GCM(metaKey, metaJson)       AAD = 头部前 46 字节 + wrappedKey
+  + AES-256-CTR(bodyKey, ctrIv) 视频密文（长度与明文相同）
+  ```
+  - 密钥层次：`密码 → PBKDF2-HMAC-SHA256(salt, iterations) → KEK`；每个文件随机 32 字节 `fileKey`，
+    被 KEK 包裹后写进文件头；再从 `fileKey` 用 HMAC-SHA256 按标签派生 `metaKey` / `bodyKey`，
+    避免同一把密钥跨 GCM 与 CTR 复用
+  - **完全自描述**：salt / iterations / wrappedKey / 加密元数据（原文件名、相对路径、大小、
+    时长分辨率、正文 CTR 初始计数器）都在密文内。只要记得密码，任何时候（清数据 / 重装 / 换机）
+    重新添加目录、扫描到 `.venc` 就会生成「待解锁」占位条目，输入密码即可解锁并还原原名 / 播放
+  - **头部被认证**：salt / iterations / fileId 参与 wrappedKey 的 GCM AAD，wrappedKey 又作为
+    元数据的 AAD；篡改头部任意字节都会在解包 / 解元数据时失败，不会解出错误明文
+  - **只认一种格式**：魔数严格等于 `QYENC003` 的才是有效密文，其余一律拒绝
+- **自愈**：输入正确密码解开任意密文时，如果列表密码信息缺失（重装 / 清数据）或设备密钥包裹失效，
+  会自动用这次派生的盐与 KEK 重建 `folderLock` / 重新用设备主密钥包裹 `kekEnvelope`，之后免密加密继续可用
+- **解密性能**：AES-CTR 正文 64KB 手动缓冲循环（不用内部缓冲很小的 `CipherInputStream`），
+  加 256KB 文件流缓冲；批量解除加密时清单在所有文件完成后只落盘一次、同盐值只跑一次 PBKDF2
+- **状态直观可见**：列表头有「列表已锁定 / 列表未锁定」标签和「N 个文件已加密 / 文件均未加密」统计；
   每个文件行都有「未加密 / 已加密 / 已锁定」徽标，加密文件缩略图左上角还有锁角标
-- 播放加密视频时通过 `EncryptedVideoDataSource` 边读边解密（兼容新旧格式）：AES-CTR 支持按字节随机定位，
+- 播放加密视频时通过 `EncryptedVideoDataSource` 边读边解密：AES-CTR 支持按字节随机定位，
   拖动进度不用整部解密、不产生明文缓存
-- **重扫绝不丢弃加密条目**；分组里还有加密文件时不允许移除分组（需先解除加密或删除）
-- 旧版（v1.13.0 列表级加密）数据会在输入密码解锁时自动迁移成文件级结构，旧密码沿用为列表密码
+- **重扫以磁盘为准**：清单里的加密条目只有在对应 `.venc` 仍在（或还能读出合法文件头）时才保留；
+  新发现的 `QYENC003` 密文自动生成待解锁占位条目；分组里还有加密文件时不允许移除分组
 - 说明：文件是真正加密写回的，请务必记住密码；忘记密码将无法恢复加密的视频文件
 
 ---
@@ -226,7 +241,7 @@ video/
         ├── QingYingApp.kt              # 手写依赖容器（唯一的"注入"处）
         ├── MainActivity.kt             # 收口倒计时退出信号
         ├── data/
-        │   ├── Models.kt               # VideoItem（含文件级 FileLock）/ VideoFolder / PlayProgress / AppPrefs
+        │   ├── Models.kt               # VideoItem / VideoFolder（含列表密码 FileLock）/ PlayProgress / AppPrefs
         │   ├── VideoStore.kt           # DataStore + JSON（folders / progress / prefs 三个 key）
         │   ├── VideoScanner.kt         # SAF 递归扫描 + 时长分辨率探测
         │   ├── LibraryRepository.kt    # 分组管理 / 扫描编排 / 播放进度 / 文件级加解密 / 删除文件
@@ -295,13 +310,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 
 | 包 | 路径 | 体积 |
 |---|---|---|
-| release（推荐） | `app/build/outputs/apk/release/QingYing-1.18.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
-| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.18.0-debug.apk` | 约 30 MB |
+| release（推荐） | `app/build/outputs/apk/release/QingYing-1.19.0-release.apk` | **约 6.9 MB**（含 FFmpeg） |
+| debug（便于看崩溃堆栈） | `app/build/outputs/apk/debug/QingYing-1.19.0-debug.apk` | 约 30 MB |
 
 装到手机：
 
 ```bash
-adb install -r app/build/outputs/apk/release/QingYing-1.18.0-release.apk
+adb install -r app/build/outputs/apk/release/QingYing-1.19.0-release.apk
 ```
 
 ### 签名
@@ -322,14 +337,14 @@ release 包用 `keystore/qingying-release.jks` 签名：
 仓库自带 `.github/workflows/build-apk.yml`：**打 tag 才触发**（也可在 Actions 页手动触发）。
 
 ```bash
-git tag v1.18.0          # 需以 v 开头，建议与 versionName 一致
-git push origin v1.18.0  # 推上去即触发编译
+git tag v1.19.0          # 需以 v 开头，建议与 versionName 一致
+git push origin v1.19.0  # 推上去即触发编译
 ```
 
 产物有两个去处：
 
 - **GitHub Release**（仅 tag 构建）：自动创建/更新对应 tag 的 Release，并把 APK
-  作为附件挂上去，文件名形如 `QingYing-v1.18.0.apk`
+  作为附件挂上去，文件名形如 `QingYing-v1.19.0.apk`
   （**附件名必须纯 ASCII**：GitHub 会删掉 Release 资源名里的非 ASCII 字符）
 - **Artifact**（tag 与手动触发都有）：名为 `qingying-release-apk`，保留 90 天
 
@@ -365,7 +380,7 @@ base64 -i keystore/qingying-release.jks
 本地用同一条命令对照：
 
 ```bash
-apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.18.0-release.apk
+apksigner verify --print-certs app/build/outputs/apk/release/QingYing-1.19.0-release.apk
 ```
 
 两边的 SHA-256 必须一致（本项目本地是 `3fa551ff…17ec`），否则那个包无法覆盖安装。
@@ -585,6 +600,14 @@ mp3 / aac / flac / opus / vorbis 等常见编码。只有 MP2、AC3、DTS 这类
   Release 附件 `QingYing-v1.12.0.apk`（7.25 MB）验签 `CN=QingYing` / `3fa551ff…17ec`。
   图标是纯矢量（无位图资源），已在 512px / 48px 两档渲染确认可辨识；
   各家启动器的遮罩形状（圆形 / 方圆形）没有逐一验证
+- **v1.19.0（全新加密设计 QYENC003，不再兼容旧密文格式）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
+  编译通过（零警告）。移除 `QYVENC01` / `QYENC002` / sidecar / 列表级加密迁移 / 条目内的 lock 字段；
+  `PlaylistCrypto` 重写为单一 `QYENC003` 容器：头部 salt / iterations / fileId 作 AAD 认证，
+  文件密钥用 HMAC 按标签派生 metaKey / bodyKey 分离用途，元数据（含原名 / 路径 / CTR IV）随密文自描述；
+  解锁 / 解密只从密文头部取密钥信息，数据库与设备密钥库都不再参与恢复；扫描改为以磁盘密文为准；
+  启动时按 `AppPrefs.cryptoRevision` 一次性重置旧列表密码 / 锁定态并移除读不了的旧加密条目。
+  JVM 独立测试覆盖：往返、错密码拒绝、头部逐字段篡改检测、旧魔数拒绝、非对齐随机定位切片、
+  密码校验值；真机仍需复核加密 / 解锁 / 解除加密 / 重装后从 `.venc` 恢复
 - **v1.18.0（列表锁定与文件加密分离 + 自描述密文 QYENC002 + 解密提速）**：`:app:compileDebugKotlin -x :app:packageDebugResources`
   编译通过（零警告）。「锁定列表」只锁定列表本身（不再顺带加密文件），新增独立的「加密列表全部文件」；
   列表头 / 文件行增加「已锁定 / 未锁定」「未加密 / 已加密 / 已锁定」标签；解密改为 64KB 手动缓冲 + 批量落盘一次；
